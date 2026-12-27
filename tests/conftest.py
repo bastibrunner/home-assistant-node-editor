@@ -24,6 +24,10 @@ async def editor(
 ) -> MockConfigEntry:
     """Start the editor with the blueprints of the WAGO integration."""
     shutil.copytree(BLUEPRINTS, tmp_path / "blueprints/automation/wago750")
+    (tmp_path / "configuration.yaml").write_text(
+        "automation: !include automations.yaml\n"
+    )
+    (tmp_path / "automations.yaml").write_text("[]\n")
     monkeypatch.setattr(hass.config, "config_dir", str(tmp_path))
     assert await async_setup_component(hass, "automation", {})
     entry = MockConfigEntry(domain=DOMAIN)

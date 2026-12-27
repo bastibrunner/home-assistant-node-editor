@@ -10,7 +10,7 @@ from pytest_homeassistant_custom_component.typing import (
 
 from homeassistant.core import HomeAssistant
 
-FLOW = {"id": "1", "name": "Keller", "nodes": {"entity:light.x": {"x": 1, "y": 2}}}
+PLACES = {"entity:light.x": {"x": 1, "y": 2.5}}
 CONFIG = {
     "alias": "Taster",
     "description": "",
@@ -21,12 +21,12 @@ CONFIG = {
 }
 
 
-async def test_flows(
+async def test_places(
     hass: HomeAssistant, editor: MockConfigEntry, hass_ws_client: WebSocketGenerator
 ) -> None:
-    """Flows are stored, but an outdated window cannot overwrite them."""
+    """Places are stored, but an outdated window cannot overwrite them."""
     client = await hass_ws_client(hass)
-    save = {"type": "node_editor/save_flows", "flows": [FLOW], "revision": 0}
+    save = {"type": "node_editor/save_places", "places": PLACES, "revision": 0}
     await client.send_json_auto_id(save)
     assert (await client.receive_json())["result"] == {"revision": 1}
     await client.send_json_auto_id(save)
@@ -35,7 +35,7 @@ async def test_flows(
     assert await hass.config_entries.async_reload(editor.entry_id)
     await client.send_json_auto_id({"type": "node_editor/load"})
     result = (await client.receive_json())["result"]
-    assert result["flows"] == [FLOW]
+    assert result["places"] == PLACES
     assert result["revision"] == 1
 
 
@@ -111,3 +111,53 @@ async def test_yaml(
     )
     text = (await client.receive_json())["result"]["yaml"]
     assert text.startswith("automation:\n- alias: Taster\n")
+
+
+async def test_places_of_version_1(
+    hass: HomeAssistant,
+    editor: MockConfigEntry,
+    hass_ws_client: WebSocketGenerator,
+    hass_storage: dict,
+) -> None:
+    """The pages of the first version are replaced by an automatic arrangement."""
+    hass_storage["node_editor"] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": "node_editor",
+        "data": {"flows": [{"id": "1", "name": "A", "nodes": {}}], "revision": 3},
+    }
+    assert await hass.config_entries.async_reload(editor.entry_id)
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": "node_editor/load"})
+    result = (await client.receive_json())["result"]
+    assert result["places"] == {}
+    assert result["revision"] == 3
+
+
+async def test_used_entities(
+    hass: HomeAssistant,
+    editor: MockConfigEntry,
+    hass_client: ClientSessionGenerator,
+    hass_ws_client: WebSocketGenerator,
+) -> None:
+    """For automations with own steps the editor knows what they use and control."""
+    config = {
+        "alias": "Eigene",
+        "triggers": [{"trigger": "state", "entity_id": "binary_sensor.tuer"}],
+        "conditions": [
+            {"condition": "state", "entity_id": "sun.sun", "state": "above_horizon"}
+        ],
+        "actions": [
+            {"delay": 1},
+            {"action": "light.turn_on", "target": {"entity_id": ["light.a"]}},
+        ],
+    }
+    http = await hass_client()
+    response = await http.post("/api/config/automation/config/8", json=config)
+    assert response.status == HTTPStatus.OK
+    await hass.async_block_till_done()
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": "node_editor/load"})
+    (automation,) = (await client.receive_json())["result"]["automations"]
+    assert automation["reads"] == ["binary_sensor.tuer", "sun.sun"]
+    assert automation["controls"] == ["light.a"]

@@ -206,6 +206,18 @@ const ONLY_REPORTING = ["binary_sensor", "sensor", "event", "person", "device_tr
 /** Whether a blueprint can do something with an entity. */
 export const isControllable = (entityId) => !ONLY_REPORTING.includes(domainOf(entityId));
 
+const DOMAIN_LABELS = {
+  alarm_control_panel: "Alarmanlage", binary_sensor: "Melder", button: "Knopf", calendar: "Kalender", camera: "Kamera",
+  climate: "Klima", conversation: "Sprachassistent", counter: "Zähler", cover: "Rollo", device_tracker: "Gerät (Standort)", event: "Taster / Ereignis",
+  fan: "Ventilator", input_boolean: "Schalter-Helfer", input_button: "Knopf-Helfer", input_datetime: "Zeit-Helfer",
+  input_number: "Zahl-Helfer", input_select: "Auswahl-Helfer", input_text: "Text-Helfer", light: "Licht", lock: "Schloss",
+  media_player: "Medien", number: "Zahl", person: "Person", remote: "Fernbedienung", scene: "Szene", schedule: "Zeitplan",
+  script: "Skript", select: "Auswahl", sensor: "Sensor", siren: "Sirene", sun: "Sonne", switch: "Schalter", timer: "Timer",
+  todo: "Aufgaben", update: "Update", vacuum: "Saugroboter", valve: "Ventil", weather: "Wetter", zone: "Zone",
+};
+
+export const domainLabel = (domain) => DOMAIN_LABELS[domain] ?? domain;
+
 /** What an entity can be told to do. */
 export function inputChannels(entityId) {
   return (INPUTS[domainOf(entityId)] ?? []).map(([name, label]) => ({ name, label }));
@@ -314,8 +326,10 @@ export function kindOf(config, blueprints) {
 /**
  * All wires of an automation. A port is {node, side, name}, where the name is
  * "entity" for the entity itself, "ch:…" for a channel and "in:…" for an input.
+ * An automation with steps of its own has the ports "reads" and "controls",
+ * its wires only show which entities it uses.
  */
-export function wiresOf(uid, config, blueprints) {
+export function wiresOf({ uid, config, reads = [], controls = [] }, blueprints) {
   const kind = kindOf(config, blueprints);
   if (kind === "direct") {
     const { entity, channel, wires } = parseDirect(config);
@@ -327,8 +341,21 @@ export function wiresOf(uid, config, blueprints) {
       to: { node: `entity:${wire.entity}`, side: "in", name: `ch:${wire.channel}` },
     }));
   }
-  if (kind !== "blueprint") return [];
   const node = `automation:${uid}`;
+  if (kind === "other") {
+    return [
+      ...reads.map((entity) => ({
+        id: `${uid}|reads|${entity}`, uid, entity, shownOnly: true,
+        from: { node: `entity:${entity}`, side: "out", name: "entity" },
+        to: { node, side: "in", name: "reads" },
+      })),
+      ...controls.map((entity) => ({
+        id: `${uid}|controls|${entity}`, uid, entity, shownOnly: true,
+        from: { node, side: "out", name: "controls" },
+        to: { node: `entity:${entity}`, side: "in", name: "entity" },
+      })),
+    ];
+  }
   return blueprints[config.use_blueprint.path].inputs.filter(portKind).flatMap((input) =>
     wiredEntities(input, config).map((entity) => {
       const own = { node, side: input.output ? "out" : "in", name: `in:${input.key}` };
@@ -367,6 +394,7 @@ export function matchPorts(a, b, lookup) {
   if (other.name !== "entity") {
     return { reason: "An einen Blueprint gehört die ganze Entität, also der Anschluss neben ihrem Namen" };
   }
+  if (!own.name.startsWith("in:")) return { reason: "Diese Automatisierung hat eigene Schritte und lässt sich hier nicht ändern" };
   const input = lookup.inputOf(own);
   if (!input || !fits(input, lookup.entity(other.node.slice(7)))) {
     return { reason: `Diese Entität passt nicht zu „${input?.name ?? "?"}“` };

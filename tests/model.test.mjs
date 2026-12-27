@@ -75,12 +75,15 @@ test("nothing is hidden: automations with more than wires are not shown as wires
 
 test("wires point from the button through the blueprint to the light", () => {
   const config = addEntity(light, addEntity(buttons, empty, "event.a"), "light.a");
-  const wires = wiresOf("1", config, blueprints).map(({ from, to }) => [from.node, from.name, to.node, to.name]);
+  const wires = wiresOf({ uid: "1", config }, blueprints).map(({ from, to }) => [from.node, from.name, to.node, to.name]);
   assert.deepEqual(wires, [
     ["entity:event.a", "entity", "automation:1", "in:buttons"],
     ["automation:1", "in:light", "entity:light.a", "entity"],
   ]);
-  assert.deepEqual(wiresOf("1", config, {}), []);
+  const other = wiresOf({ uid: "1", config, reads: ["sun.sun"], controls: ["light.a"] }, {});
+  assert.deepEqual(other.map(({ from, to, shownOnly }) => [from.node, to.node, shownOnly]), [
+    ["entity:sun.sun", "automation:1", true], ["automation:1", "entity:light.a", true],
+  ]);
 });
 
 test("only matching ports connect, in either direction", () => {
@@ -96,6 +99,7 @@ test("only matching ports connect, in either direction", () => {
   assert.ok(matchPorts(port("entity:event.a", "out", "ch:event:pressed"), input, lookup).reason);
   assert.ok(matchPorts(button, port("entity:light.a", "in", "entity"), lookup).expand);
   assert.ok(matchPorts(port("automation:1", "out", "in:light"), port("automation:2", "in", "in:buttons"), lookup).reason);
+  assert.match(matchPorts(button, port("automation:1", "in", "reads"), lookup).reason, /eigene Schritte/);
   const channels = [port("entity:event.a", "out", "ch:event:pressed"), port("entity:light.a", "in", "ch:toggle")];
   assert.deepEqual(matchPorts(...channels, lookup), { from: channels[0], to: channels[1] });
 });

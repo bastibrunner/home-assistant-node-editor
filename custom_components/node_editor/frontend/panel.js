@@ -1,11 +1,12 @@
 import {
-  addEntity, buildDirect, deepEqual, directAction, domainOf, fits, inputChannels, inputsOf, isControllable, kindOf,
+  addEntity, buildDirect, deepEqual, directAction, domainOf, fits, inputChannels, inputsOf, isControllable, domainLabel, kindOf,
   matchPorts, missingInputs, outputChannels, parseDirect, portKind, removeEntity, wiredEntities,
   wiresOf, withInput,
 } from "./model.js";
+import { arrange, connectedNodes, freePlace, matchesText, NODE_WIDTH, visibleNodes } from "./layout.js";
 import style from "./style.js";
 
-const NODE_WIDTH = 230;
+const NO_AREA = "Ohne Bereich";
 const clone = (value) => structuredClone(value);
 const newId = (() => {
   let last = 0;
@@ -49,16 +50,19 @@ async function loadSelectors() {
 
 // Outlives the panel, so unsaved changes survive a visit to another page of HA
 const store = {
-  loaded: false, flows: [], savedFlows: [], revision: 0, automations: new Map(), blueprints: {},
-  flowId: null, undo: [], views: {},
+  loaded: false, places: {}, savedPlaces: {}, revision: 0, automations: new Map(), blueprints: {}, undo: [],
+  open: new Set(), view: { x: 60, y: 40, scale: 1 }, layoutId: 0,
+  filter: { query: "", types: new Set(), all: false },
 };
 
 class NodeEditorPanel extends HTMLElement {
   #hass;
   #selection = null; // {node} or {wire}
-  #paletteKind = "entities";
-  #query = "";
-  #wiring = null;
+  #positions = new Map(); // where the nodes are shown, see #layout
+  #labels = [];
+  #kept = new Set(); // shown until the filter changes, even if they do not match any more
+  #elements = new Map();
+  #ports = new Map();
   #shownStates = new Map();
   #selectors = [];
   #saving = false;
@@ -99,7 +103,7 @@ class NodeEditorPanel extends HTMLElement {
     try {
       if (!store.loaded || !this.#isDirty()) await this.#load();
       await this.#hasSize();
-      this.#render();
+      this.#showFilterResult();
     } catch (error) {
       this.canvas.append(h("div", { class: "empty" }, `Laden fehlgeschlagen: ${errorText(error)}`));
     }
@@ -120,27 +124,21 @@ class NodeEditorPanel extends HTMLElement {
   async #load() {
     const data = await this.#hass.callWS({ type: "node_editor/load" });
     store.automations = new Map(
-      data.automations.map(({ uid, entity_id, config, editable }) => [
+      data.automations.map(({ uid, entity_id, config, editable, reads, controls }) => [
         uid,
-        { uid, entityId: entity_id, config, original: config, editable, deleted: false },
+        { uid, entityId: entity_id, config, original: config, editable, reads, controls, deleted: false },
       ]),
     );
     store.blueprints = data.blueprints;
-    store.flows = data.flows.length ? clone(data.flows) : [{ id: newId(), name: "Flow 1", nodes: {} }];
+    store.places = data.places;
+    store.savedPlaces = clone(data.places);
     store.revision = data.revision;
     store.undo = [];
-    if (!store.flows.some((flow) => flow.id === store.flowId)) store.flowId = store.flows[0].id;
-    for (const flow of store.flows) this.#placeMissing(flow);
-    store.savedFlows = clone(store.flows);
     store.loaded = true;
     if (data.automations_error) this.#toast(`automations.yaml ist nicht lesbar: ${data.automations_error}`);
   }
 
   // ------------------------------------------------------------------- data
-
-  get #flow() {
-    return store.flows.find((flow) => flow.id === store.flowId);
-  }
 
   #entity(entityId) {
     const state = this.#hass.states[entityId];
@@ -151,15 +149,18 @@ class NodeEditorPanel extends HTMLElement {
     return this.#hass.states[entityId]?.attributes.friendly_name ?? entityId;
   }
 
-  #automationsOn(flow) {
-    return Object.keys(flow.nodes)
-      .filter((node) => node.startsWith("automation:"))
-      .map((node) => store.automations.get(node.slice(11)))
-      .filter((automation) => automation && !automation.deleted);
+  #areaOf(entityId) {
+    const entry = this.#hass.entities?.[entityId];
+    const areaId = entry?.area_id ?? this.#hass.devices?.[entry?.device_id]?.area_id;
+    return this.#hass.areas?.[areaId]?.name ?? NO_AREA;
   }
 
-  #wires(flow = this.#flow) {
-    return this.#automationsOn(flow).flatMap(({ uid, config }) => wiresOf(uid, config, store.blueprints));
+  #automations() {
+    return [...store.automations.values()].filter((automation) => !automation.deleted);
+  }
+
+  #wires() {
+    return this.#automations().flatMap((automation) => wiresOf(automation, store.blueprints));
   }
 
   #blueprintOf(automation) {
@@ -180,7 +181,7 @@ class NodeEditorPanel extends HTMLElement {
   }
 
   #isDirty() {
-    return !deepEqual(store.flows, store.savedFlows) || [...store.automations.values()].some((a) => this.#isChanged(a));
+    return !deepEqual(store.places, store.savedPlaces) || [...store.automations.values()].some((a) => this.#isChanged(a));
   }
 
   /** Run a change that can be undone, then draw everything again. */
@@ -193,73 +194,119 @@ class NodeEditorPanel extends HTMLElement {
   #undo() {
     const last = store.undo.pop();
     if (!last) return;
-    store.flows = last.flows;
-    store.flowId = last.flowId;
+    store.places = last.places;
     store.automations = new Map(last.automations);
     this.#selection = null;
+    if (last.layoutId === store.layoutId) this.#positions = last.positions;
+    else this.#layout();
     this.#render();
   }
 
-  // ------------------------------------------------------------- placement
+  // ------------------------------------------------- filter and arrangement
 
-  #heightOf(node, place) {
-    if (node.startsWith("entity:")) {
-      if (!place?.open) return 90;
-      const entityId = node.slice(7);
-      const channels = inputChannels(entityId).length + outputChannels(entityId, this.#entity(entityId).attributes).length;
-      return 90 + 26 * channels;
-    }
-    const automation = store.automations.get(node.slice(11));
-    const ports = automation && this.#blueprintOf(automation)?.inputs?.filter(portKind).length;
-    return 80 + 26 * (ports ?? 0);
+  get #isFiltered() {
+    return Boolean(store.filter.query.trim() || store.filter.types.size);
   }
 
-  /** The next free place at or below a point. */
-  #freePlace(flow, node, x, y) {
-    const height = this.#heightOf(node, flow.nodes[node]);
-    const others = Object.entries(flow.nodes).filter(([name, place]) => name !== node && "x" in place);
-    for (let tries = 0; tries < 200; tries++) {
-      const hit = others.find(([name, place]) =>
-        Math.abs(place.x - x) < NODE_WIDTH + 20 && y < place.y + this.#heightOf(name, place) + 14 && place.y < y + height + 14);
-      if (!hit) break;
-      y = hit[1].y + this.#heightOf(...hit) + 15;
-    }
-    return { x: Math.round(x), y: Math.round(y) };
-  }
-
-  /** Give a place to all entities that are wired, but not on the flow yet. */
-  #placeMissing(flow) {
-    for (const { uid, config } of this.#automationsOn(flow)) {
-      const own = flow.nodes[`automation:${uid}`];
-      for (const wire of wiresOf(uid, config, store.blueprints)) {
-        const direct = parseDirect(config);
-        for (const [side, port] of [["from", wire.from], ["to", wire.to]]) {
-          if (flow.nodes[port.node]) continue;
-          const anchor = direct ? flow.nodes[wire.from.node] ?? { x: own.ax ?? 40, y: own.ay ?? 40 } : own;
-          const shift = side === "from" ? (direct ? 0 : -330) : 330;
-          flow.nodes[port.node] = {
-            ...this.#freePlace(flow, port.node, anchor.x + shift, anchor.y),
-            ...(direct ? { open: true } : {}),
-          };
-        }
-      }
-      delete own.ax;
-      delete own.ay;
-    }
-  }
-
-  #addEntityNode(entityId, x, y) {
-    const node = `entity:${entityId}`;
-    if (this.#flow.nodes[node]) {
-      this.#selection = { node };
-      this.#render();
-      this.#toast("Diese Entität ist schon auf dem Flow");
-      return;
-    }
-    this.#change(() => {
-      this.#flow.nodes[node] = this.#freePlace(this.#flow, node, x, y);
-      this.#selection = { node };
+  /** The entities that can be found: all but hidden ones and, unless wanted, settings of devices. */
+  #listedEntities() {
+    return Object.keys(this.#hass.states).filter((entityId) => {
+      const entry = this.#hass.entities?.[entityId];
+      return domainOf(entityId) !== "automation" && !entry?.hidden && (store.filter.all || !entry?.entity_category);
     });
+  }
+
+  #matches(entityId) {
+    const { types, query } = store.filter;
+    return (!types.size || types.has(domainOf(entityId))) &&
+      matchesText(query, `${this.#entityName(entityId)} ${entityId} ${this.#areaOf(entityId)}`);
+  }
+
+  #visible(wires) {
+    const wired = wires.flatMap(({ from, to }) => [from.node, to.node]).filter((node) => node.startsWith("entity:"));
+    const entities = new Set([...this.#listedEntities().map((entityId) => `entity:${entityId}`), ...wired]);
+    let nodes = entities;
+    if (this.#isFiltered) {
+      nodes = visibleNodes(new Set([...entities].filter((node) => this.#matches(node.slice(7)))), wires);
+    }
+    for (const node of this.#kept) if (!node.startsWith("entity:") || entities.has(node)) nodes.add(node);
+    const result = new Set([...nodes].filter((node) => node.startsWith("entity:")));
+    for (const { uid, config, original } of this.#automations()) {
+      const node = `automation:${uid}`;
+      const isShown = !this.#isFiltered || nodes.has(node) || !original;
+      if (isShown && kindOf(config, store.blueprints) !== "direct") result.add(node);
+    }
+    return result;
+  }
+
+  /** Close enough to the real height to arrange nodes before they are drawn. */
+  #sizeOf(used) {
+    return (node) => {
+      if (node.startsWith("entity:")) {
+        const entityId = node.slice(7);
+        if (!store.open.has(entityId)) return 82 + 26 * (used.get(node) ?? 0);
+        return 90 + 26 * (inputChannels(entityId).length + outputChannels(entityId, this.#entity(entityId).attributes).length);
+      }
+      const automation = store.automations.get(node.slice(11));
+      return 80 + 26 * (this.#blueprintOf(automation)?.inputs?.filter(portKind).length ?? 2);
+    };
+  }
+
+  #arrange(nodes, wires, places) {
+    const channels = new Map();
+    for (const { from, to } of wires) {
+      for (const { node, name } of [from, to]) {
+        if (name.startsWith("ch:")) channels.set(node, (channels.get(node) ?? new Set()).add(name));
+      }
+    }
+    const names = new Map([...nodes].map((node) => [node, node.startsWith("entity:")
+      ? `${this.#entityName(node.slice(7))}` : store.automations.get(node.slice(11)).config.alias ?? ""]));
+    const areas = new Map([...nodes].map((node) => [node, node.startsWith("entity:") ? this.#areaOf(node.slice(7)) : ""]));
+    const { compare } = new Intl.Collator(undefined, { numeric: true });
+    const sorted = [...nodes].sort((a, b) =>
+      (areas.get(a) === NO_AREA) - (areas.get(b) === NO_AREA) || compare(areas.get(a), areas.get(b)) || compare(names.get(a), names.get(b)));
+    return arrange(sorted, wires, {
+      places,
+      sizeOf: this.#sizeOf(new Map([...channels].map(([node, used]) => [node, used.size]))),
+      groupOf: (node) => areas.get(node),
+    });
+  }
+
+  /**
+   * Arrange everything that is visible. With a filter the nodes move together
+   * and places are neither used nor stored, so the whole house stays as it is.
+   */
+  #layout() {
+    store.layoutId++;
+    this.#kept.clear();
+    const wires = this.#wires();
+    const { positions, labels } = this.#arrange(this.#visible(wires), wires, this.#isFiltered ? {} : store.places);
+    this.#positions = positions;
+    this.#labels = labels;
+  }
+
+  /** Make room for nodes that changed their height. */
+  #rearrange() {
+    const { positions, labels } = this.#arrange(this.#kept, this.#wires(), {});
+    this.#positions = positions;
+    this.#labels = labels;
+  }
+
+  #showFilterResult() {
+    this.#layout();
+    if (this.#selection && !this.#positions.has(this.#selection.node)) this.#selection = null;
+    this.#render();
+    this.#showStart();
+  }
+
+  #move(node, place) {
+    this.#positions.set(node, place);
+    if (!this.#isFiltered) store.places[node] = place;
+  }
+
+  /** These nodes and all that are connected with them stay where they are from now on. */
+  #keepPlace(...nodes) {
+    for (const node of connectedNodes(nodes, this.#wires())) if (this.#positions.has(node)) this.#move(node, this.#positions.get(node));
   }
 
   #addBlueprintNode(path, x, y) {
@@ -274,19 +321,8 @@ class NodeEditorPanel extends HTMLElement {
           use_blueprint: { path, input: {} },
         },
       });
-      this.#flow.nodes[node] = this.#freePlace(this.#flow, node, x, y);
+      this.#move(node, freePlace(this.#positions, this.#sizeOf(new Map()), node, x, y));
       this.#selection = { node };
-    });
-  }
-
-  #addAutomation(uid, x, y) {
-    this.#change(() => {
-      const { config } = store.automations.get(uid);
-      const node = `automation:${uid}`;
-      const direct = kindOf(config, store.blueprints) === "direct";
-      this.#flow.nodes[node] = direct ? { ax: x, ay: y } : this.#freePlace(this.#flow, node, x, y);
-      this.#placeMissing(this.#flow);
-      this.#selection = direct ? null : { node };
     });
   }
 
@@ -296,7 +332,7 @@ class NodeEditorPanel extends HTMLElement {
     const match = this.#match(a, b);
     if (match.reason) {
       if (match.expand) {
-        for (const node of match.expand) this.#flow.nodes[node].open = true;
+        for (const node of match.expand) store.open.add(node.slice(7));
         this.#render();
       }
       this.#toast(match.reason);
@@ -311,6 +347,7 @@ class NodeEditorPanel extends HTMLElement {
       this.#change(() => {
         automation.config = addEntity(this.#inputOf(blueprintPort), automation.config, entityId);
         this.#updateAlias(automation);
+        this.#keepPlace(from.node, to.node);
       });
       return;
     }
@@ -319,7 +356,7 @@ class NodeEditorPanel extends HTMLElement {
     const channel = from.name.slice(3);
     const target = to.node.slice(7);
     const command = to.name.slice(3);
-    const existing = this.#automationsOn(this.#flow).find((automation) => {
+    const existing = this.#automations().find((automation) => {
       const direct = automation.editable && parseDirect(automation.config);
       return direct && direct.entity === source && direct.channel === channel;
     });
@@ -327,6 +364,7 @@ class NodeEditorPanel extends HTMLElement {
       return;
     }
     this.#change(() => {
+      this.#keepPlace(from.node, to.node);
       if (existing) {
         existing.config = { ...existing.config, actions: [...existing.config.actions, directAction(target, command)] };
         this.#updateAlias(existing);
@@ -338,7 +376,6 @@ class NodeEditorPanel extends HTMLElement {
         config: buildDirect(source, channel, [directAction(target, command)], ""),
       };
       store.automations.set(uid, automation);
-      this.#flow.nodes[`automation:${uid}`] = {};
       this.#updateAlias(automation);
     });
   }
@@ -346,6 +383,10 @@ class NodeEditorPanel extends HTMLElement {
   #disconnect(wire) {
     const automation = store.automations.get(wire.uid);
     if (!this.#checkEditable(automation)) return;
+    if (wire.shownOnly) {
+      this.#toast("Diese Automatisierung hat eigene Schritte und lässt sich hier nicht ändern");
+      return;
+    }
     this.#change(() => {
       this.#removeWire(wire);
       this.#selection = null;
@@ -371,33 +412,32 @@ class NodeEditorPanel extends HTMLElement {
   #deleteAutomation(automation) {
     if (automation.original) automation.deleted = true;
     else store.automations.delete(automation.uid);
-    for (const flow of store.flows) delete flow.nodes[`automation:${automation.uid}`];
+    delete store.places[`automation:${automation.uid}`];
   }
 
   #removeNode(node) {
     if (node.startsWith("entity:")) {
-      const wires = this.#wires().filter((wire) => wire.from.node === node || wire.to.node === node);
-      if (wires.some((wire) => !store.automations.get(wire.uid).editable)) {
-        this.#toast("Die Entität gehört zu einer Automatisierung, die nur in YAML geändert werden kann");
-        return;
-      }
-      this.#change(() => {
-        // From the last to the first, because removing one moves those after it
-        for (const wire of wires.reverse()) this.#removeWire(wire);
-        delete this.#flow.nodes[node];
-        this.#selection = null;
-      });
+      this.#toast("Entitäten bleiben stehen. Rechts lassen sich alle ihre Verbindungen trennen.");
       return;
     }
     const automation = store.automations.get(node.slice(11));
-    if (automation.original) {
-      this.#toast("Rechts wählen: nur vom Flow nehmen oder die Automatisierung löschen");
-      return;
-    }
+    if (!this.#checkEditable(automation)) return;
     this.#change(() => {
       this.#deleteAutomation(automation);
       this.#selection = null;
     });
+  }
+
+  #disconnectEntity(node) {
+    const wires = this.#wires().filter((wire) => wire.from.node === node || wire.to.node === node);
+    const own = wires.filter((wire) => !wire.shownOnly && store.automations.get(wire.uid).editable);
+    if (own.length) {
+      this.#change(() => {
+        // From the last to the first, because removing one moves those after it
+        for (const wire of own.reverse()) this.#removeWire(wire);
+      });
+    }
+    if (own.length < wires.length) this.#toast("Automatisierungen mit eigenen Schritten oder aus anderen YAML-Dateien bleiben verbunden");
   }
 
   #checkEditable(automation) {
@@ -475,21 +515,16 @@ class NodeEditorPanel extends HTMLElement {
       }
     }
 
-    // Flows only refer to automations that exist in HA
-    const flows = clone(store.flows);
-    for (const flow of flows) {
-      for (const node of Object.keys(flow.nodes)) {
-        const automation = node.startsWith("automation:") && store.automations.get(node.slice(11));
-        if (automation && !automation.original) delete flow.nodes[node];
-      }
-    }
+    // Places only refer to automations that exist in HA
+    const places = Object.fromEntries(Object.entries(store.places).filter(([node]) =>
+      node.startsWith("entity:") || store.automations.get(node.slice(11))?.original));
     let message = problems.length
       ? `${problems.length} nicht gespeichert: ${problems[0].config.alias}: ${problems[0].error}`
       : "Gespeichert";
     try {
-      const { revision } = await this.#hass.callWS({ type: "node_editor/save_flows", revision: store.revision, flows });
+      const { revision } = await this.#hass.callWS({ type: "node_editor/save_places", revision: store.revision, places });
       store.revision = revision;
-      store.savedFlows = flows;
+      store.savedPlaces = places;
     } catch (error) {
       message = error.code === "outdated"
         ? "Die Anordnung wurde in einem anderen Fenster geändert und deshalb nicht gespeichert. Bitte neu laden."
@@ -526,18 +561,21 @@ class NodeEditorPanel extends HTMLElement {
     try {
       await this.#load();
       this.#selection = null;
-      this.#render();
+      this.#showFilterResult();
     } catch (error) {
       this.#toast(`Laden fehlgeschlagen: ${errorText(error)}`);
     }
   }
 
   async #showYaml() {
-    const automations = this.#automationsOn(this.#flow).map(({ uid, config }) => ({ id: uid, ...config }));
+    const shown = new Set(this.#wires().filter(({ from, to }) => this.#kept.has(from.node) && this.#kept.has(to.node)).map(({ uid }) => uid));
+    const automations = this.#automations()
+      .filter(({ uid }) => shown.has(uid) || this.#kept.has(`automation:${uid}`))
+      .map(({ uid, config }) => ({ id: uid, ...config }));
     try {
       const { yaml } = await this.#hass.callWS({ type: "node_editor/yaml", automations });
       const text = h("textarea", { value: yaml, readOnly: true, "aria-label": "YAML" });
-      this.#dialog("YAML dieses Flows", [
+      this.#dialog("YAML der angezeigten Automatisierungen", [
         h("p", { class: "note" }, "Zum Beispiel für ein Package in Git. Dort eingetragene Automatisierungen danach hier löschen, sonst laufen sie doppelt."),
         text,
       ], h("button", { onclick: () => { text.select(); navigator.clipboard?.writeText(yaml); } }, "Kopieren"));
@@ -553,19 +591,26 @@ class NodeEditorPanel extends HTMLElement {
     this.menuButton.hass = this.#hass;
     this.menuButton.narrow = this.isNarrow;
     this.header = h("div", { class: "actions" });
-    this.tabs = h("nav", { "aria-label": "Flows" });
+    let timer;
+    this.types = h("div", { class: "types", role: "group", ariaLabel: "Typen" });
+    this.status = h("span", { class: "status", role: "status" });
+    this.search = h("input", {
+      type: "search", value: store.filter.query, placeholder: "Entitäten filtern, z. B. Flur, Bad", "aria-label": "Entitäten filtern",
+      oninput: () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          store.filter.query = this.search.value;
+          this.#showFilterResult();
+        }, 250);
+      },
+    });
+    this.filter = h("div", { class: "filter" }, this.search, this.types, this.status);
     this.items = h("div", { class: "items" });
-    this.kinds = h("div", { class: "kinds" });
-    this.palette = h("aside", { class: "palette closed" },
-      this.kinds,
-      h("div", { class: "search" }, h("input", {
-        type: "search", placeholder: "Suchen", "aria-label": "Suchen",
-        oninput: (event) => { this.#query = event.target.value; this.#renderPalette(); },
-      })),
-      this.items);
+    this.palette = h("aside", { class: "palette closed" }, h("h2", {}, "Blueprints"), this.items);
     this.lines = svg("svg");
     this.nodes = h("div");
-    this.world = h("div", { class: "world" }, this.lines, this.nodes);
+    this.titles = h("div");
+    this.world = h("div", { class: "world" }, this.titles, this.lines, this.nodes);
     this.hint = h("div", { class: "empty" });
     this.canvas = h("div", { class: "canvas", onpointerdown: (event) => this.#onCanvasDown(event) },
       this.world, this.hint,
@@ -579,23 +624,21 @@ class NodeEditorPanel extends HTMLElement {
     this.shadowRoot.replaceChildren(
       h("style", {}, style),
       h("header", {}, this.menuButton, h("h1", {}, "Node-Editor"), h("span", { class: "spacer" }), this.header),
-      this.tabs, this.main);
+      this.filter, this.main);
   }
 
   #render() {
     this.#renderHeader();
-    this.#renderTabs();
     this.#renderPalette();
-    const isNew = !store.views[store.flowId];
     this.#renderNodes();
+    this.#renderFilter();
     this.#renderInspector();
-    if (isNew) this.#fit();
   }
 
   #renderHeader() {
     const dirty = store.loaded && this.#isDirty();
     this.header.replaceChildren(
-      h("button", { class: "only-narrow", onclick: () => { this.palette.classList.toggle("closed"); } }, "Hinzufügen"),
+      h("button", { class: "only-narrow", onclick: () => { this.palette.classList.toggle("closed"); } }, "Blueprints"),
       h("button", { onclick: () => this.#undo(), disabled: !store.undo.length }, "Rückgängig"),
       h("button", { onclick: () => this.#showYaml() }, "YAML"),
       h("button", { onclick: () => this.#reload() }, "Neu laden"),
@@ -603,106 +646,49 @@ class NodeEditorPanel extends HTMLElement {
         this.#saving ? "Speichert …" : "Speichern"));
   }
 
-  #renderTabs() {
-    this.tabs.replaceChildren(
-      ...store.flows.map((flow) => h("button", {
-        class: flow.id === store.flowId ? "active" : "",
-        title: "Doppelklick: umbenennen",
+  #renderFilter() {
+    const { filter } = store;
+    const listed = this.#listedEntities();
+    const types = new Set([...listed.map(domainOf), ...filter.types]);
+    const { scrollLeft } = this.types;
+    this.types.replaceChildren(
+      ...(this.#isFiltered ? [h("button", {
+        class: "reset",
         onclick: () => {
-          if (flow.id === store.flowId) return;
-          store.flowId = flow.id;
-          this.#selection = null;
-          this.#render();
+          filter.query = this.search.value = "";
+          filter.types.clear();
+          this.#showFilterResult();
         },
-        ondblclick: () => this.#renameFlow(flow),
-      }, flow.name)),
+      }, "Filter aufheben")] : []),
+      ...[...types].sort((a, b) => domainLabel(a).localeCompare(domainLabel(b))).map((type) => h("button", {
+        class: filter.types.has(type) ? "active" : "", "aria-pressed": String(filter.types.has(type)), title: type,
+        onclick: () => {
+          if (!filter.types.delete(type)) filter.types.add(type);
+          this.#showFilterResult();
+        },
+      }, domainLabel(type))),
       h("button", {
-        "aria-label": "Neuer Flow",
+        class: filter.all ? "active" : "", "aria-pressed": String(filter.all),
+        title: "Zeigt auch Entitäten, die Geräte einstellen oder ihren Zustand melden",
         onclick: () => {
-          const name = prompt("Name des neuen Flows, zum Beispiel Keller")?.trim();
-          if (!name) return;
-          this.#change(() => {
-            const flow = { id: newId(), name, nodes: {} };
-            store.flows.push(flow);
-            store.flowId = flow.id;
-            this.#selection = null;
-          });
+          filter.all = !filter.all;
+          this.#showFilterResult();
         },
-      }, "+"));
-  }
-
-  #renameFlow(flow) {
-    const name = prompt("Name des Flows", flow.name)?.trim();
-    if (name && name !== flow.name) this.#change(() => { flow.name = name; });
+      }, "+ Diagnose"));
+    this.types.scrollLeft = scrollLeft;
+    const entities = [...this.#kept].filter((node) => node.startsWith("entity:")).length;
+    this.status.textContent = `${entities} Entitäten`;
   }
 
   // ---------------------------------------------------------------- palette
 
   #renderPalette() {
-    const kinds = { entities: "Entitäten", blueprints: "Blueprints", automations: "Vorhandene" };
-    this.kinds.replaceChildren(...Object.entries(kinds).map(([kind, label]) => h("button", {
-      class: kind === this.#paletteKind ? "active" : "",
-      onclick: () => { this.#paletteKind = kind; this.#renderPalette(); },
-    }, label)));
-
-    const words = this.#query.toLowerCase().split(/\s+/).filter(Boolean);
-    const found = (...texts) => words.every((word) => texts.join(" ").toLowerCase().includes(word));
-    let content;
-    if (this.#paletteKind === "entities") content = this.#entityItems(found);
-    else if (this.#paletteKind === "blueprints") content = this.#blueprintItems(found);
-    else content = this.#automationItems(found);
-    this.items.replaceChildren(...(content.length ? content : [h("div", { class: "note" }, "Nichts gefunden")]));
-  }
-
-  #areaOf(entityId) {
-    const entry = this.#hass.entities?.[entityId];
-    const areaId = entry?.area_id ?? this.#hass.devices?.[entry?.device_id]?.area_id;
-    return this.#hass.areas?.[areaId]?.name;
-  }
-
-  #entityItems(found) {
-    const groups = new Map();
-    for (const entityId of Object.keys(this.#hass.states)) {
-      const entry = this.#hass.entities?.[entityId];
-      if (domainOf(entityId) === "automation" || entry?.hidden || entry?.entity_category) continue;
-      const area = this.#areaOf(entityId);
-      if (!found(this.#entityName(entityId), entityId, area ?? "")) continue;
-      const group = area ?? "Ohne Bereich";
-      if (!groups.has(group)) groups.set(group, []);
-      groups.get(group).push(entityId);
-    }
-    let left = 200;
-    const result = [];
-    for (const group of [...groups.keys()].sort((a, b) => (a === "Ohne Bereich") - (b === "Ohne Bereich") || a.localeCompare(b))) {
-      const ids = groups.get(group).sort((a, b) => this.#entityName(a).localeCompare(this.#entityName(b))).slice(0, left);
-      if (!ids.length) {
-        result.push(h("div", { class: "note" }, "Es gibt weitere Treffer. Bitte genauer suchen."));
-        break;
-      }
-      left -= ids.length;
-      result.push(h("h3", {}, group), ...ids.map((id) =>
-        this.#item(this.#entityName(id), id, (x, y) => this.#addEntityNode(id, x, y))));
-    }
-    return result;
-  }
-
-  #blueprintItems(found) {
-    return Object.entries(store.blueprints)
-      .filter(([path, blueprint]) => blueprint.inputs && found(blueprint.name, path))
+    const items = Object.entries(store.blueprints)
+      .filter(([, blueprint]) => blueprint.inputs)
       .sort(([, a], [, b]) => a.name.localeCompare(b.name))
       .map(([path, blueprint]) => this.#item(blueprint.name, path, (x, y) => this.#addBlueprintNode(path, x, y)));
-  }
-
-  #automationItems(found) {
-    const shown = new Set(this.#automationsOn(this.#flow).map(({ uid }) => uid));
-    const items = [...store.automations.values()]
-      .filter(({ uid, config, deleted }) => !deleted && !shown.has(uid) && found(config.alias ?? uid))
-      .sort((a, b) => (a.config.alias ?? a.uid).localeCompare(b.config.alias ?? b.uid))
-      .map(({ uid, config }) => this.#item(
-        config.alias ?? uid,
-        { blueprint: "Blueprint", direct: "Direkte Verbindung", other: "Nur als Kasten" }[kindOf(config, store.blueprints)],
-        (x, y) => this.#addAutomation(uid, x, y)));
-    return items.length ? [h("div", { class: "note" }, "Automatisierungen, die nicht auf diesem Flow sind:"), ...items] : [];
+    this.items.replaceChildren(...(items.length ? items : [h("div", { class: "note" },
+      "Es gibt noch keine. Unter „Einstellungen → Automatisierungen & Szenen → Blueprints“ lassen sich welche importieren.")]));
   }
 
   /** An entry that is added by a click or by dragging it onto the canvas. */
@@ -745,32 +731,48 @@ class NodeEditorPanel extends HTMLElement {
   // ------------------------------------------------------------------ nodes
 
   #renderNodes() {
-    this.#shownStates.clear();
-    const flow = this.#flow;
     const wires = this.#wires();
+    const visible = this.#visible(wires);
+    this.#kept = visible;
+    if ([...visible].some((node) => !this.#positions.has(node))) {
+      this.#positions = this.#arrange(visible, wires, Object.fromEntries(this.#positions)).positions;
+    }
     const used = new Set(wires.flatMap(({ from, to }) => [`${from.node}|out|${from.name}`, `${to.node}|in|${to.name}`]));
-    const elements = [];
-    for (const [node, place] of Object.entries(flow.nodes)) {
-      let element;
-      if (node.startsWith("entity:")) element = this.#entityNode(node, place, used);
-      else {
-        const automation = store.automations.get(node.slice(11));
-        if (!automation || automation.deleted || kindOf(automation.config, store.blueprints) === "direct") continue;
-        element = this.#automationNode(node, automation);
-      }
-      if (this.#selection?.node === node) element.classList.add("selected");
+    this.#shownStates.clear();
+    this.#elements.clear();
+    this.#ports.clear();
+    for (const node of visible) {
+      const element = node.startsWith("entity:")
+        ? this.#entityNode(node, used)
+        : this.#automationNode(node, store.automations.get(node.slice(11)));
+      const place = this.#positions.get(node);
       element.style.left = `${place.x}px`;
       element.style.top = `${place.y}px`;
       element.addEventListener("pointerdown", (event) => this.#onNodeDown(event, node, element));
-      elements.push(element);
+      this.#elements.set(node, element);
     }
-    this.nodes.replaceChildren(...elements);
-    this.hint.hidden = elements.length > 0;
-    this.hint.replaceChildren(h("div", {},
-      "Entitäten und Blueprints aus der Liste hierher ziehen.", h("br"),
-      "Dann von einem Anschluss zum anderen eine Linie ziehen."));
+    this.nodes.replaceChildren(...this.#elements.values());
+    this.titles.replaceChildren(...this.#labels.map(({ text, x, y }) => {
+      const title = h("div", { class: "area" }, text);
+      title.style.left = `${x}px`;
+      title.style.top = `${y}px`;
+      return title;
+    }));
+    this.hint.hidden = visible.size > 0;
+    this.hint.textContent = "Keine Entität passt zu diesem Filter";
     this.#applyView();
+    this.#markSelection(wires);
+  }
+
+  #markSelection(wires) {
+    for (const [node, element] of this.#elements) element.classList.toggle("selected", this.#selection?.node === node);
     this.#renderWires(wires);
+  }
+
+  #select(selection) {
+    this.#selection = selection;
+    this.#markSelection();
+    this.#renderInspector();
   }
 
   #port(node, side, name, label) {
@@ -781,24 +783,26 @@ class NodeEditorPanel extends HTMLElement {
       onpointerdown: (event) => this.#onPortDown(event, port, element),
     });
     element.port = port;
+    this.#ports.set(`${node}|${side}|${name}`, { element });
     return element;
   }
 
-  #entityNode(node, place, used) {
+  #entityNode(node, used) {
     const entityId = node.slice(7);
     const { attributes } = this.#entity(entityId);
+    const isOpen = store.open.has(entityId);
     const state = this.#hass.states[entityId];
     const rows = [
       ...inputChannels(entityId).map((channel) => ["in", channel]),
       ...outputChannels(entityId, attributes).map((channel) => ["out", channel]),
-    ].filter(([side, { name }]) => place.open || used.has(`${node}|${side}|ch:${name}`));
+    ].filter(([side, { name }]) => isOpen || used.has(`${node}|${side}|ch:${name}`));
     const icon = document.createElement("ha-state-icon");
     icon.hass = this.#hass;
     icon.stateObj = state;
     const sub = h("div", { class: "sub" });
     this.#shownStates.set(entityId, { state: null, icon, sub });
     this.#showState(entityId);
-    return h("div", { class: `node entity${state ? "" : " faulty"}`, "data-node": node },
+    return h("div", { class: `node entity${state ? "" : " faulty"}${isOpen ? " open" : ""}`, "data-node": node },
       h("div", { class: "head" },
         isControllable(entityId) || used.has(`${node}|in|entity`)
           ? this.#port(node, "in", "entity", "Eingang der Entität, für Ausgänge von Blueprints") : null,
@@ -808,14 +812,14 @@ class NodeEditorPanel extends HTMLElement {
       rows.length ? h("div", { class: "rows" }, rows.map(([side, { name, label }]) =>
         h("div", { class: `row ${side}` }, label, this.#port(node, side, `ch:${name}`, label)))) : null,
       h("button", {
-        class: "more", "aria-expanded": String(Boolean(place.open)),
+        class: "more", "aria-expanded": String(isOpen),
         onpointerdown: (event) => event.stopPropagation(),
         onclick: () => {
-          if (place.open) delete place.open;
-          else place.open = true;
-          this.#render();
+          if (!store.open.delete(entityId)) store.open.add(entityId);
+          if (this.#isFiltered) this.#rearrange();
+          this.#renderNodes();
         },
-      }, place.open ? "Kanäle zuklappen" : "Kanäle anzeigen"));
+      }, isOpen ? "Kanäle zuklappen" : "Kanäle anzeigen"));
   }
 
   #automationNode(node, automation) {
@@ -828,18 +832,21 @@ class NodeEditorPanel extends HTMLElement {
       return h("div", { class: `row ${side}${missing.has(input.key) ? " missing" : ""}${input.required ? "" : " optional"}` },
         input.name, this.#port(node, side, `in:${input.key}`, input.description ?? input.name));
     };
+    const rows = blueprint?.inputs
+      ? [...ports.filter((input) => !input.output), ...ports.filter((input) => input.output)].map(row)
+      : [["in", "reads", "Verwendet"], ["out", "controls", "Steuert"]].map(([side, name, label]) =>
+        h("div", { class: `row ${side} optional` }, label, this.#port(node, side, name, label)));
     const classes = ["node", blueprint?.inputs ? "blueprint" : "other"];
     if (this.#isChanged(automation)) classes.push("changed");
     if (automation.error) classes.push("faulty");
-    let sub = blueprint?.name ?? "Automatisierung";
+    let sub = blueprint?.name ?? "Automatisierung mit eigenen Schritten";
     if (blueprint?.error || (config.use_blueprint && !blueprint)) sub = `Blueprint fehlt: ${config.use_blueprint.path}`;
     if (!automation.editable) sub = `Nur in YAML änderbar · ${sub}`;
     return h("div", { class: classes.join(" "), "data-node": node },
       h("div", { class: "head" }, h("div", { class: "names" },
         h("div", { class: "title" }, config.alias ?? automation.uid),
         h("div", { class: "sub", title: sub }, sub))),
-      ports.length ? h("div", { class: "rows" },
-        ports.filter((input) => !input.output).map(row), ports.filter((input) => input.output).map(row)) : null,
+      rows.length ? h("div", { class: "rows" }, rows) : null,
       automation.error ? h("div", { class: "problem" }, automation.error) : null);
   }
 
@@ -865,9 +872,16 @@ class NodeEditorPanel extends HTMLElement {
 
   // ------------------------------------------------------------------ wires
 
-  #portElement({ node, side, name }) {
-    return [...this.nodes.querySelectorAll(".port")].find(
-      ({ port }) => port.node === node && port.side === side && port.name === name);
+  /** Where a port is. Measured once and then moved along with its node. */
+  #portPlace({ node, side, name }) {
+    const port = this.#ports.get(`${node}|${side}|${name}`);
+    const place = this.#positions.get(node);
+    if (!port || !place) return null;
+    if (!port.offset) {
+      const center = this.#centerOf(port.element);
+      port.offset = { x: center.x - place.x, y: center.y - place.y };
+    }
+    return { x: place.x + port.offset.x, y: place.y + port.offset.y };
   }
 
   #centerOf(element) {
@@ -883,18 +897,16 @@ class NodeEditorPanel extends HTMLElement {
   #renderWires(wires = this.#wires()) {
     const elements = [];
     for (const wire of wires) {
-      const from = this.#portElement(wire.from);
-      const to = this.#portElement(wire.to);
+      const from = this.#portPlace(wire.from);
+      const to = this.#portPlace(wire.to);
       if (!from || !to) continue;
-      const curve = this.#curve(this.#centerOf(from), this.#centerOf(to));
+      const curve = this.#curve(from, to);
       const group = svg("g", { class: `wire${this.#selection?.wire?.id === wire.id ? " selected" : ""}` },
-        svg("path", { class: `line${wire.input ? "" : " direct"}`, d: curve }),
+        svg("path", { class: `line${wire.shownOnly ? " shown-only" : wire.input ? "" : " direct"}`, d: curve }),
         svg("path", { class: "hit", d: curve }));
       group.addEventListener("pointerdown", (event) => {
         event.stopPropagation();
-        this.#selection = { wire };
-        this.#renderNodes();
-        this.#renderInspector();
+        this.#select({ wire });
       });
       elements.push(group);
     }
@@ -904,7 +916,7 @@ class NodeEditorPanel extends HTMLElement {
   // ------------------------------------------------------------------- view
 
   get #view() {
-    return (store.views[store.flowId] ??= { x: 60, y: 40, scale: 1 });
+    return store.view;
   }
 
   #toWorld(clientX, clientY) {
@@ -916,6 +928,7 @@ class NodeEditorPanel extends HTMLElement {
   #applyView() {
     const { x, y, scale } = this.#view;
     this.world.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
+    this.canvas.classList.toggle("far", scale < 0.4);
     this.canvas.style.backgroundSize = `${22 * scale}px ${22 * scale}px`;
     this.canvas.style.backgroundPosition = `${x}px ${y}px`;
   }
@@ -923,7 +936,7 @@ class NodeEditorPanel extends HTMLElement {
   #zoomAt(clientX, clientY, factor) {
     const view = this.#view;
     const box = this.canvas.getBoundingClientRect();
-    const scale = Math.min(2, Math.max(0.25, view.scale * factor));
+    const scale = Math.min(2, Math.max(0.05, view.scale * factor));
     const point = this.#toWorld(clientX, clientY);
     view.x = clientX - box.left - point.x * scale;
     view.y = clientY - box.top - point.y * scale;
@@ -936,20 +949,41 @@ class NodeEditorPanel extends HTMLElement {
     this.#zoomAt(box.left + box.width / 2, box.top + box.height / 2, factor);
   }
 
-  #fit() {
-    const elements = [...this.nodes.children];
-    if (!elements.length) return;
-    const left = Math.min(...elements.map((e) => e.offsetLeft));
-    const top = Math.min(...elements.map((e) => e.offsetTop));
-    const right = Math.max(...elements.map((e) => e.offsetLeft + e.offsetWidth));
-    const bottom = Math.max(...elements.map((e) => e.offsetTop + e.offsetHeight));
+  #bounds() {
+    const boxes = [...this.#elements].map(([node, element]) => ({ ...this.#positions.get(node), height: element.offsetHeight }));
+    if (!boxes.length) return null;
+    return {
+      left: Math.min(...boxes.map(({ x }) => x)),
+      top: Math.min(...boxes.map(({ y }) => y)) - 40,
+      right: Math.max(...boxes.map(({ x }) => x + NODE_WIDTH)),
+      bottom: Math.max(...boxes.map(({ y, height }) => y + height)),
+    };
+  }
+
+  #fit(smallest = 0.05) {
+    const bounds = this.#bounds();
+    if (!bounds) return;
+    const { left, top, right, bottom } = bounds;
     const { clientWidth, clientHeight } = this.canvas;
-    const scale = Math.min(1, Math.max(0.25, Math.min((clientWidth - 80) / (right - left), (clientHeight - 80) / (bottom - top))));
-    Object.assign(this.#view, {
-      scale,
-      x: (clientWidth - (right + left) * scale) / 2,
-      y: (clientHeight - (bottom + top) * scale) / 2,
-    });
+    const wanted = Math.min(1, (clientWidth - 80) / (right - left), (clientHeight - 80) / (bottom - top));
+    const scale = Math.max(smallest, wanted);
+    // What does not fit is shown from its beginning
+    const start = (from, to, size) => (to - from) * scale > size - 60 ? 40 - from * scale : (size - (to + from) * scale) / 2;
+    Object.assign(this.#view, { scale, x: start(left, right, clientWidth), y: start(top, bottom, clientHeight) });
+    this.#applyView();
+  }
+
+  /** Show everything if it stays readable, else the selected node or the beginning. */
+  #showStart() {
+    this.#fit(0.6);
+    const place = this.#positions.get(this.#selection?.node);
+    if (!place) return;
+    const { clientWidth, clientHeight } = this.canvas;
+    const { x, y, scale } = this.#view;
+    const [left, top] = [x + place.x * scale, y + place.y * scale];
+    if (left > 0 && top > 0 && left + NODE_WIDTH * scale < clientWidth && top + 200 * scale < clientHeight) return;
+    this.#view.x = clientWidth / 2 - (place.x + NODE_WIDTH / 2) * scale;
+    this.#view.y = clientHeight / 2 - (place.y + 80) * scale;
     this.#applyView();
   }
 
@@ -993,39 +1027,40 @@ class NodeEditorPanel extends HTMLElement {
       this.#applyView();
     }, () => {
       this.canvas.classList.remove("panning");
-      if (!moved && this.#selection) {
-        this.#selection = null;
-        this.#renderNodes();
-        this.#renderInspector();
-      }
+      if (!moved && this.#selection) this.#select(null);
     });
   }
 
   #onNodeDown(down, node, element) {
     down.stopPropagation();
     if (down.button) return;
-    const place = this.#flow.nodes[node];
-    const start = { ...place };
+    const start = this.#positions.get(node);
     const { scale } = this.#view;
+    const wires = this.#wires();
     let moved = false;
     this.#track(down, (move) => {
       moved ||= Math.hypot(move.clientX - down.clientX, move.clientY - down.clientY) > 4;
       if (!moved) return;
-      place.x = Math.round(start.x + (move.clientX - down.clientX) / scale);
-      place.y = Math.round(start.y + (move.clientY - down.clientY) / scale);
+      const place = {
+        x: Math.round(start.x + (move.clientX - down.clientX) / scale),
+        y: Math.round(start.y + (move.clientY - down.clientY) / scale),
+      };
+      this.#positions.set(node, place);
       element.style.left = `${place.x}px`;
       element.style.top = `${place.y}px`;
-      this.#renderWires();
+      this.#renderWires(wires);
     }, () => {
-      this.#selection = { node };
-      if (!moved) {
-        this.#renderNodes();
-        this.#renderInspector();
-        return;
+      if (moved && !this.#isFiltered) {
+        const place = this.#positions.get(node);
+        this.#positions.set(node, start);
+        this.#pushUndo();
+        this.#move(node, place);
+        this.#keepPlace(node);
+        this.#renderHeader();
+      } else if (moved) {
+        this.#toast("Mit Filter ordnet sich die Ansicht selbst an. Dauerhaft verschieben lassen sich Nodes nur ohne Filter.");
       }
-      const { x, y } = place;
-      Object.assign(place, { x: start.x, y: start.y });
-      this.#change(() => Object.assign(place, { x, y }));
+      this.#select({ node });
     });
   }
 
@@ -1079,7 +1114,7 @@ class NodeEditorPanel extends HTMLElement {
     const candidates = Object.keys(this.#hass.states)
       .filter((id) => !wired.includes(id) && fits(input, this.#entity(id)))
       .sort((a, b) => this.#entityName(a).localeCompare(this.#entityName(b)));
-    const own = this.#flow.nodes[port.node];
+    const own = this.#positions.get(port.node);
     const list = h("div", { class: "items" });
     let dialog;
     const show = (query) => {
@@ -1091,7 +1126,12 @@ class NodeEditorPanel extends HTMLElement {
           this.#change(() => {
             const node = `entity:${id}`;
             const x = point ? point.x - (port.side === "in" ? NODE_WIDTH : 0) : own.x + (port.side === "in" ? -330 : 330);
-            this.#flow.nodes[node] ??= this.#freePlace(this.#flow, node, x, point ? point.y - 23 : own.y);
+            // An entity that belongs to another flow stays there
+            const isLoose = !this.#wires().some(({ from, to }) => from.node === node || to.node === node);
+            if (isLoose || !this.#positions.has(node)) {
+              this.#move(node, freePlace(this.#positions, this.#sizeOf(new Map()), node, x, point ? point.y - 23 : own.y));
+            }
+            this.#keepPlace(port.node, node);
             automation.config = addEntity(input, automation.config, id);
             this.#updateAlias(automation);
           });
@@ -1116,30 +1156,12 @@ class NodeEditorPanel extends HTMLElement {
       // The wire may be a new object after a change
       const wire = this.#wires().find(({ id }) => id === this.#selection.wire.id);
       if (wire) content = this.#inspectWire(wire);
-    } else if (this.#selection?.node && this.#flow.nodes[this.#selection.node]) {
+    } else if (this.#selection?.node && this.#kept.has(this.#selection.node)) {
       const { node } = this.#selection;
       content = node.startsWith("entity:") ? this.#inspectEntity(node) : this.#inspectAutomation(node);
-    } else if (!Object.keys(this.#flow.nodes).length && store.flows.length > 1) {
-      content = this.#inspectFlow();
     }
     this.inspector.hidden = !content;
     this.inspector.replaceChildren(...(content ?? []).filter(Boolean));
-  }
-
-  #inspectFlow() {
-    return [
-      h("h2", {}, this.#flow.name),
-      h("p", {}, "Dieser Flow ist leer."),
-      h("div", { class: "buttons" },
-        h("button", { onclick: () => this.#renameFlow(this.#flow) }, "Umbenennen"),
-        h("button", {
-          class: "danger",
-          onclick: () => this.#change(() => {
-            store.flows = store.flows.filter((flow) => flow.id !== store.flowId);
-            store.flowId = store.flows[0].id;
-          }),
-        }, "Flow löschen")),
-    ];
   }
 
   #inspectEntity(node) {
@@ -1151,7 +1173,7 @@ class NodeEditorPanel extends HTMLElement {
       h("div", { class: "buttons" },
         this.#hass.states[entityId] && h("button", { onclick: () => this.dispatchEvent(new CustomEvent("hass-more-info", {
           bubbles: true, composed: true, detail: { entityId } })) }, "Details und Bedienung"),
-        h("button", { class: "danger", onclick: () => this.#removeNode(node) }, "Mit allen Verbindungen entfernen")),
+        h("button", { class: "danger", onclick: () => this.#disconnectEntity(node) }, "Alle Verbindungen trennen")),
     ];
   }
 
@@ -1161,6 +1183,11 @@ class NodeEditorPanel extends HTMLElement {
       ? this.#entityName(node.slice(7))
       : automation.config.alias ?? automation.uid;
     const content = [h("h2", {}, `${name(wire.from)} → ${name(wire.to)}`)];
+    if (wire.shownOnly) {
+      content.push(h("p", {}, "Diese Automatisierung hat eigene Schritte. Die Linie zeigt nur, dass sie die Entität benutzt."),
+        h("div", { class: "buttons" }, this.#openButton(automation)));
+      return content;
+    }
     if (wire.input) {
       const input = this.#blueprintOf(automation).inputs.find(({ key }) => key === wire.input);
       content.push(h("p", {}, input.name));
@@ -1206,18 +1233,9 @@ class NodeEditorPanel extends HTMLElement {
     }
     content.push(h("div", { class: "buttons" },
       automation.original ? this.#openButton(automation) : null,
-      automation.original ? h("button", {
-        onclick: () => this.#change(() => {
-          delete this.#flow.nodes[node];
-          this.#selection = null;
-        }),
-      }, "Nur vom Flow nehmen, läuft weiter") : null,
       h("button", {
         class: "danger", disabled: !editable,
-        onclick: () => this.#change(() => {
-          this.#deleteAutomation(automation);
-          this.#selection = null;
-        }),
+        onclick: () => this.#removeNode(node),
       }, "Automatisierung löschen")));
     return content;
   }
@@ -1279,9 +1297,10 @@ class NodeEditorPanel extends HTMLElement {
 
   #pushUndo() {
     store.undo.push({
-      flows: clone(store.flows),
-      flowId: store.flowId,
+      places: { ...store.places },
       automations: [...store.automations].map(([uid, automation]) => [uid, { ...automation }]),
+      positions: new Map(this.#positions),
+      layoutId: store.layoutId,
     });
     if (store.undo.length > 50) store.undo.shift();
   }

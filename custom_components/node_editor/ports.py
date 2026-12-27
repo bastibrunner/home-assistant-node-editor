@@ -62,6 +62,25 @@ def output_inputs(data: dict[str, Any]) -> set[str]:
     return found
 
 
+def controlled_entities(config: dict[str, Any]) -> set[str]:
+    """Return the entities that the actions of an automation are aimed at."""
+    found: set[str] = set()
+    for step in _mappings([config.get("actions"), config.get("action")]):
+        targets = [step.get("scene")]
+        if isinstance(step.get("action", step.get("service")), str):
+            targets.append(step.get("entity_id"))
+            targets.extend(
+                part.get("entity_id")
+                for part in (step.get("target"), step.get("data"))
+                if isinstance(part, dict)
+            )
+        for target in targets:
+            if isinstance(target, str):
+                target = target.split(",")
+            found.update(name.strip() for name in target or [] if isinstance(name, str))
+    return found
+
+
 def describe_blueprint(blueprint: Blueprint) -> dict[str, Any]:
     """Return what the editor needs to show a blueprint as a node."""
     outputs = output_inputs(blueprint.data)

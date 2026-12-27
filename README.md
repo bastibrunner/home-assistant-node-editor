@@ -18,12 +18,17 @@ Danach steht der Editor in der Seitenleiste, nur für Administratoren.
 
 ## Bedienung
 
-- **Hinzufügen:** links eine Entität oder einen Blueprint anklicken oder auf die Fläche ziehen. „Vorhandene“ zeigt Automatisierungen, die es schon gibt.
+Eine Fläche zeigt alle Entitäten und alle vorhandenen Automatisierungen mit ihren Verbindungen. Ein Flow ist ein Blueprint mit allen Entitäten, die mit ihm verbunden sind. Entitäten ohne Verbindung stehen darunter, nach Bereichen geordnet.
+
+- **Filtern:** oben nach Name, Entitäts-ID oder Bereich suchen und nach Typ auswählen. Passt eine Entität, erscheint ihr ganzer Flow. Mehrere Wörter müssen alle vorkommen, ein Komma trennt Alternativen: `licht flur, bad`. Sind Name und Typ angegeben, muss beides passen.
+- **Hinzufügen:** links einen Blueprint anklicken oder auf die Fläche ziehen.
 - **Verbinden:** eine Linie von einem Anschluss zum anderen ziehen. Passende Anschlüsse leuchten auf. Ein Klick auf den Anschluss eines Blueprints zeigt alle passenden Entitäten.
 - **Einstellen:** Einen Blueprint anklicken, um Werte wie Dauer oder Helligkeit rechts einzutragen.
-- **Entfernen:** Node oder Linie anklicken und die Entf-Taste drücken oder rechts den Knopf benutzen.
+- **Trennen und löschen:** Linie anklicken und die Entf-Taste drücken trennt sie. Bei einem Blueprint löscht das die Automatisierung, nach einer Rückfrage beim Speichern. Entitäten bleiben immer stehen.
+- **Anordnen:** Der Editor ordnet alles selbst an. Sobald eine Node verschoben wurde, behält sie mit allem, was verbunden ist, ihren Platz. Mit Filter rücken die Treffer zusammen, Verschieben gilt dann nur vorübergehend.
 - **Speichern:** Erst dann ändert sich etwas in Home Assistant. Unvollständige Blueprints werden nicht gespeichert und zeigen, was fehlt.
-- **Flows** sind Seiten, zum Beispiel eine je Stockwerk. Doppelklick auf den Namen benennt um. Ein leerer Flow lässt sich löschen.
+
+Versteckte Entitäten fehlen. Entitäten, die Geräte einstellen oder ihren Zustand melden, zeigt „+ Diagnose“.
 
 ### Zwei Arten von Verbindungen
 
@@ -40,21 +45,21 @@ Blueprints kennen in Home Assistant nur Eingaben. Der Editor zeigt eine Eingabe 
 
 ## Grenzen
 
-- **Eigene Schritte:** Automatisierungen mit Bedingungen, Verzögerungen oder Verzweigungen erscheinen nur als Kasten ohne Anschlüsse. Der Editor ändert sie nicht.
-- **Andere YAML-Dateien:** Automatisierungen aus Packages werden angezeigt, lassen sich aber nur dort ändern. Umgekehrt gibt „YAML“ einen Flow so aus, dass er in ein Package passt.
+- **Eigene Schritte:** Automatisierungen mit Bedingungen, Verzögerungen oder Verzweigungen erscheinen als Kasten. Gestrichelte Linien zeigen, welche Entitäten sie verwenden und steuern. Entitäten, die nur in Templates vorkommen, können fehlen. Der Editor ändert diese Automatisierungen nicht.
+- **Andere YAML-Dateien:** Automatisierungen aus Packages werden angezeigt, lassen sich aber nur dort ändern. Umgekehrt gibt „YAML“ die gerade angezeigten Automatisierungen so aus, dass sie in ein Package passen.
 - **Blueprints** nur für Automatisierungen, nicht für Skripte. Eingaben für Geräte und Bereiche stehen rechts in den Einstellungen und sind keine Anschlüsse.
 - **Änderungen an anderer Stelle:** Wurde eine Automatisierung inzwischen woanders geändert, überschreibt der Editor sie nicht, sondern bittet darum, neu zu laden.
 
 ## Entwicklung
 
-Die Oberfläche in `custom_components/node_editor/frontend` ist einfaches JavaScript und muss nicht gebaut werden: `model.js` enthält die Logik, `panel.js` die Darstellung. Nach einer Änderung die Seite neu laden.
+Die Oberfläche in `custom_components/node_editor/frontend` ist einfaches JavaScript und muss nicht gebaut werden: `model.js` enthält die Logik, `layout.js` Filter und Anordnung, `panel.js` die Darstellung. Nach einer Änderung die Seite neu laden.
 
 ```bash
 uv venv --python 3.14
 uv pip install pytest-homeassistant-custom-component ruff
 uv pip install -c .venv/lib/python3.14/site-packages/homeassistant/package_constraints.txt habluetooth bluetooth-adapters
 .venv/bin/python -m pytest
-node --test tests/model.test.mjs
+node --test tests/*.test.mjs
 ```
 
 Die Python-Tests brauchen Node.js: Sie lassen die Automatisierungen, die `model.js` erzeugt, in Home Assistant laufen. `tests/blueprints` sind Kopien aus [home-assistant-wago750](https://github.com/bastibrunner/home-assistant-wago750).

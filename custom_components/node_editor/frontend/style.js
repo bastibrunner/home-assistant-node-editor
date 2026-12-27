@@ -17,20 +17,20 @@ header { display: flex; align-items: center; gap: 8px; min-height: 56px; padding
 header h1 { font-size: 20px; font-weight: 400; margin: 0 auto 0 4px; white-space: nowrap; }
 header .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 8px 0; }
 header button { color: var(--primary-text-color); }
-nav { display: flex; gap: 4px; padding: 6px 12px 0; overflow-x: auto; border-bottom: 1px solid var(--divider-color); background: var(--card-background-color); flex: none; }
-nav button { border: none; border-bottom: 3px solid transparent; border-radius: 6px 6px 0 0; background: none; white-space: nowrap; }
-nav button.active { border-bottom-color: var(--primary-color); font-weight: 500; }
+.filter { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--divider-color); background: var(--card-background-color); flex: none; }
+.filter input { flex: 0 0 260px; }
+.types { display: flex; gap: 6px; overflow-x: auto; flex: 1; scrollbar-width: thin; }
+.types button { flex: none; border-radius: 16px; padding: 4px 12px; font-size: 13px; background: none; }
+.types button.active { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
+.types button.reset { border-color: transparent; text-decoration: underline; }
+.status { color: var(--secondary-text-color); font-size: 13px; white-space: nowrap; }
 main { flex: 1; display: flex; min-height: 0; position: relative; }
 
 aside { width: 280px; flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--card-background-color); }
 aside.palette { border-right: 1px solid var(--divider-color); }
 aside.inspector { width: 330px; border-left: 1px solid var(--divider-color); padding: 16px; overflow-y: auto; gap: 14px; }
-.kinds { display: flex; padding: 8px 8px 0; gap: 4px; }
-.kinds button { flex: 1; padding: 6px 2px; border: none; background: none; font-size: 13px; }
-.kinds button.active { background: var(--secondary-background-color); font-weight: 500; }
-.search { padding: 8px; }
+.palette h2 { font-size: 16px; font-weight: 500; margin: 14px 12px 10px; }
 .items { flex: 1; overflow-y: auto; padding: 0 8px 12px; }
-.items h3 { font-size: 12px; font-weight: 500; color: var(--secondary-text-color); margin: 12px 4px 4px; }
 .item { display: block; width: 100%; text-align: left; padding: 7px 10px; margin-bottom: 4px; border: 1px solid var(--divider-color); border-radius: 8px; background: var(--primary-background-color); cursor: grab; touch-action: pan-y; user-select: none; }
 .item small { display: block; color: var(--secondary-text-color); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .note { color: var(--secondary-text-color); padding: 8px 4px; line-height: 1.4; }
@@ -38,11 +38,13 @@ aside.inspector { width: 330px; border-left: 1px solid var(--divider-color); pad
 
 .canvas { flex: 1; position: relative; overflow: hidden; min-width: 0; touch-action: none; cursor: grab;
   background-image: radial-gradient(var(--divider-color) 1px, transparent 1px); }
+.canvas.far { background-image: none; }
 .canvas.panning { cursor: grabbing; }
 .world { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-origin: 0 0; }
 svg { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
 path { fill: none; }
 path.line { stroke: var(--secondary-text-color); stroke-width: 2; }
+path.line.shown-only { stroke-dasharray: 5 5; stroke-width: 1.5; opacity: .8; }
 path.line.direct { stroke: var(--accent-color, #ff9800); }
 path.hit { stroke: transparent; stroke-width: 16; pointer-events: stroke; cursor: pointer; }
 g.wire:hover path.line { stroke-width: 3.5; }
@@ -53,6 +55,8 @@ path.draft { stroke: var(--primary-color); stroke-width: 2.5; stroke-dasharray: 
 .zoom button { min-width: 36px; padding: 6px; }
 
 .node { position: absolute; width: 230px; background: var(--card-background-color); border: 1.5px solid var(--divider-color); border-radius: 10px; box-shadow: 0 1px 4px rgba(0,0,0,.18); cursor: move; user-select: none; touch-action: none; }
+.node.open { z-index: 2; }
+.area { position: absolute; font-size: 22px; font-weight: 500; color: var(--secondary-text-color); white-space: nowrap; }
 .node.selected { border-color: var(--primary-color); box-shadow: 0 0 0 2px var(--primary-color); }
 .node.blueprint > .head { background: color-mix(in srgb, var(--primary-color) 18%, transparent); }
 .node.other > .head { background: var(--secondary-background-color); }
@@ -98,6 +102,9 @@ path.draft { stroke: var(--primary-color); stroke-width: 2.5; stroke-dasharray: 
 
 @media (max-width: 870px) {
   .only-narrow { display: inline-block; }
+  .filter { flex-wrap: wrap; }
+  .filter input { flex: 1 1 160px; }
+  .types { order: 1; flex: 1 0 100%; }
   header h1 { display: none; }
   header .spacer { margin-left: auto; }
   aside.palette.closed { display: none; }

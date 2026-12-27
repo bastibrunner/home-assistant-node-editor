@@ -19,19 +19,19 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util.yaml import dump, load_yaml
 
 from .const import DOMAIN
-from .flows import FlowStore, OutdatedFlowsError
-from .ports import describe_blueprint
+from .places import OutdatedPlacesError, PlaceStore
+from .ports import controlled_entities, describe_blueprint
 
 
 @callback
 def async_register_commands(hass: HomeAssistant) -> None:
     """Register the commands."""
     websocket_api.async_register_command(hass, ws_load)
-    websocket_api.async_register_command(hass, ws_save_flows)
+    websocket_api.async_register_command(hass, ws_save_places)
     websocket_api.async_register_command(hass, ws_yaml)
 
 
-def _get_store(hass: HomeAssistant) -> FlowStore:
+def _get_store(hass: HomeAssistant) -> PlaceStore:
     entries = hass.config_entries.async_loaded_entries(DOMAIN)
     if not entries:
         raise HomeAssistantError("The node editor is not set up")
@@ -51,6 +51,13 @@ def _blueprint_inputs(entity: Any) -> dict[str, Any] | None:
     return getattr(entity, "raw_blueprint_inputs", None) or getattr(
         entity, "_blueprint_inputs", None
     )
+
+
+def _used_entities(entity: Any, config: dict[str, Any]) -> dict[str, list[str]]:
+    """Return the entities of an automation, for those that are not from a blueprint."""
+    used = entity.referenced_entities if entity else set()
+    controls = controlled_entities(config) & used
+    return {"reads": sorted(used - controls), "controls": sorted(controls)}
 
 
 async def _get_automations(
@@ -82,6 +89,7 @@ async def _get_automations(
                 "entity_id": entity.entity_id if entity else None,
                 "config": config,
                 "editable": True,
+                **_used_entities(entity, config),
             }
         )
     automations.extend(
@@ -90,6 +98,7 @@ async def _get_automations(
             "entity_id": entity.entity_id,
             "config": _blueprint_inputs(entity) or entity.raw_config or {},
             "editable": False,
+            **_used_entities(entity, entity.raw_config or {}),
         }
         for uid, entity in entities.items()
     )
@@ -111,7 +120,7 @@ async def ws_load(
     connection.send_result(
         msg["id"],
         {
-            "flows": store.flows,
+            "places": store.places,
             "revision": store.revision,
             "automations": automations,
             "automations_error": error,
@@ -127,28 +136,27 @@ async def ws_load(
 
 @websocket_api.websocket_command(
     {
-        probatio.Required("type"): f"{DOMAIN}/save_flows",
+        probatio.Required("type"): f"{DOMAIN}/save_places",
         probatio.Required("revision"): int,
-        probatio.Required("flows"): [
-            {
-                probatio.Required("id"): str,
-                probatio.Required("name"): str,
-                probatio.Required("nodes"): {str: dict},
+        probatio.Required("places"): {
+            str: {
+                probatio.Required("x"): probatio.Any(int, float),
+                probatio.Required("y"): probatio.Any(int, float),
             }
-        ],
+        },
     }
 )
 @websocket_api.require_admin
 @websocket_api.async_response
-async def ws_save_flows(
+async def ws_save_places(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
     """Store the positions of the nodes."""
     try:
-        revision = await _get_store(hass).async_save(msg["flows"], msg["revision"])
-    except OutdatedFlowsError as err:
+        revision = await _get_store(hass).async_save(msg["places"], msg["revision"])
+    except OutdatedPlacesError as err:
         connection.send_error(msg["id"], "outdated", str(err))
         return
     connection.send_result(msg["id"], {"revision": revision})
