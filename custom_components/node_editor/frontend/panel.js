@@ -3,6 +3,7 @@ import {
   matchPorts, missingInputs, outputChannels, parseDirect, portKind, removeEntity, wiredEntities,
   wiresOf, withInput,
 } from "./model.js";
+import { pathOf, simpleRoute } from "./layers.js";
 import { arrange, connectedNodes, freePlace, matchesText, NODE_WIDTH, visibleNodes } from "./layout.js";
 import style from "./style.js";
 
@@ -60,6 +61,9 @@ class NodeEditorPanel extends HTMLElement {
   #selection = null; // {node} or {wire}
   #positions = new Map(); // where the nodes are shown, see #layout
   #labels = [];
+  #routes = new Map(); // points of the wires, valid as long as both ends are there
+  #isArranged = false;
+  #heights = new Map();
   #kept = new Set(); // shown until the filter changes, even if they do not match any more
   #elements = new Map();
   #ports = new Map();
@@ -239,26 +243,25 @@ class NodeEditorPanel extends HTMLElement {
     return result;
   }
 
-  /** Close enough to the real height to arrange nodes before they are drawn. */
-  #sizeOf(used) {
-    return (node) => {
-      if (node.startsWith("entity:")) {
-        const entityId = node.slice(7);
-        if (!store.open.has(entityId)) return 82 + 26 * (used.get(node) ?? 0);
-        return 90 + 26 * (inputChannels(entityId).length + outputChannels(entityId, this.#entity(entityId).attributes).length);
-      }
-      const automation = store.automations.get(node.slice(11));
-      return 80 + 26 * (this.#blueprintOf(automation)?.inputs?.filter(portKind).length ?? 2);
-    };
+  #heightOf(node) {
+    return this.#heights.get(node) ?? 180;
+  }
+
+  /** The height of a port in its node, measured once after drawing. */
+  #portOf({ node, side, name }) {
+    const port = this.#ports.get(`${node}|${side}|${name}`);
+    if (!port) return 24;
+    if (port.offset === undefined) {
+      const own = this.#elements.get(node);
+      let element = port.element;
+      port.offset = own.clientTop + element.offsetHeight / 2;
+      for (; element && element !== own; element = element.offsetParent) port.offset += element.offsetTop;
+      port.offset = Math.round(port.offset);
+    }
+    return port.offset;
   }
 
   #arrange(nodes, wires, places) {
-    const channels = new Map();
-    for (const { from, to } of wires) {
-      for (const { node, name } of [from, to]) {
-        if (name.startsWith("ch:")) channels.set(node, (channels.get(node) ?? new Set()).add(name));
-      }
-    }
     const names = new Map([...nodes].map((node) => [node, node.startsWith("entity:")
       ? `${this.#entityName(node.slice(7))}` : store.automations.get(node.slice(11)).config.alias ?? ""]));
     const areas = new Map([...nodes].map((node) => [node, node.startsWith("entity:") ? this.#areaOf(node.slice(7)) : ""]));
@@ -267,34 +270,34 @@ class NodeEditorPanel extends HTMLElement {
       (areas.get(a) === NO_AREA) - (areas.get(b) === NO_AREA) || compare(areas.get(a), areas.get(b)) || compare(names.get(a), names.get(b)));
     return arrange(sorted, wires, {
       places,
-      sizeOf: this.#sizeOf(new Map([...channels].map(([node, used]) => [node, used.size]))),
+      sizeOf: (node) => this.#heightOf(node),
+      portOf: (port) => this.#portOf(port),
       groupOf: (node) => areas.get(node),
     });
   }
 
   /**
-   * Arrange everything that is visible. With a filter the nodes move together
-   * and places are neither used nor stored, so the whole house stays as it is.
+   * Arrange everything that is visible the next time it is drawn. With a
+   * filter the nodes move together and places are neither used nor stored, so
+   * the whole house stays as it is.
    */
   #layout() {
     store.layoutId++;
     this.#kept.clear();
-    const wires = this.#wires();
-    const { positions, labels } = this.#arrange(this.#visible(wires), wires, this.#isFiltered ? {} : store.places);
-    this.#positions = positions;
-    this.#labels = labels;
+    this.#isArranged = false;
   }
 
-  /** Make room for nodes that changed their height. */
-  #rearrange() {
-    const { positions, labels } = this.#arrange(this.#kept, this.#wires(), {});
-    this.#positions = positions;
-    this.#labels = labels;
+  /** Forget where nodes were moved to and arrange everything anew. */
+  #arrangeAnew() {
+    if (!this.#isFiltered && Object.keys(store.places).length) {
+      this.#pushUndo();
+      store.places = {};
+    }
+    this.#showFilterResult();
   }
 
   #showFilterResult() {
     this.#layout();
-    if (this.#selection && !this.#positions.has(this.#selection.node)) this.#selection = null;
     this.#render();
     this.#showStart();
   }
@@ -304,9 +307,14 @@ class NodeEditorPanel extends HTMLElement {
     if (!this.#isFiltered) store.places[node] = place;
   }
 
-  /** These nodes and all that are connected with them stay where they are from now on. */
+  /**
+   * These nodes and all that are connected with them stay where they are from
+   * now on. Unless they were moved, connected nodes are arranged automatically.
+   */
   #keepPlace(...nodes) {
-    for (const node of connectedNodes(nodes, this.#wires())) if (this.#positions.has(node)) this.#move(node, this.#positions.get(node));
+    const connected = [...connectedNodes(nodes, this.#wires())];
+    if (!connected.some((node) => store.places[node])) return;
+    for (const node of connected) if (this.#positions.has(node)) this.#move(node, this.#positions.get(node));
   }
 
   #addBlueprintNode(path, x, y) {
@@ -321,7 +329,7 @@ class NodeEditorPanel extends HTMLElement {
           use_blueprint: { path, input: {} },
         },
       });
-      this.#move(node, freePlace(this.#positions, this.#sizeOf(new Map()), node, x, y));
+      this.#positions.set(node, freePlace(this.#positions, (other) => this.#heightOf(other), node, x, y));
       this.#selection = { node };
     });
   }
@@ -617,7 +625,8 @@ class NodeEditorPanel extends HTMLElement {
       h("div", { class: "zoom", onpointerdown: (event) => event.stopPropagation() },
         h("button", { onclick: () => this.#zoomBy(1 / 1.25), "aria-label": "Verkleinern" }, "−"),
         h("button", { onclick: () => this.#zoomBy(1.25), "aria-label": "Vergrößern" }, "+"),
-        h("button", { onclick: () => this.#fit() }, "Alles zeigen")));
+        h("button", { onclick: () => this.#fit() }, "Alles zeigen"),
+        h("button", { onclick: () => this.#arrangeAnew(), title: "Ordnet alles automatisch an, auch verschobene Nodes" }, "Neu anordnen")));
     this.canvas.addEventListener("wheel", (event) => this.#onWheel(event), { passive: false });
     this.inspector = h("aside", { class: "inspector", hidden: true });
     this.main = h("main", {}, this.palette, this.canvas, this.inspector);
@@ -734,9 +743,8 @@ class NodeEditorPanel extends HTMLElement {
     const wires = this.#wires();
     const visible = this.#visible(wires);
     this.#kept = visible;
-    if ([...visible].some((node) => !this.#positions.has(node))) {
-      this.#positions = this.#arrange(visible, wires, Object.fromEntries(this.#positions)).positions;
-    }
+    const { node: selected, wire: selectedWire } = this.#selection ?? {};
+    if ((selected && !visible.has(selected)) || (selectedWire && !visible.has(selectedWire.from.node))) this.#selection = null;
     const used = new Set(wires.flatMap(({ from, to }) => [`${from.node}|out|${from.name}`, `${to.node}|in|${to.name}`]));
     this.#shownStates.clear();
     this.#elements.clear();
@@ -745,13 +753,17 @@ class NodeEditorPanel extends HTMLElement {
       const element = node.startsWith("entity:")
         ? this.#entityNode(node, used)
         : this.#automationNode(node, store.automations.get(node.slice(11)));
-      const place = this.#positions.get(node);
-      element.style.left = `${place.x}px`;
-      element.style.top = `${place.y}px`;
       element.addEventListener("pointerdown", (event) => this.#onNodeDown(event, node, element));
       this.#elements.set(node, element);
     }
     this.nodes.replaceChildren(...this.#elements.values());
+    this.#heights = new Map([...this.#elements].map(([node, element]) => [node, element.offsetHeight]));
+    this.#placeNodes(visible, wires);
+    for (const [node, element] of this.#elements) {
+      const { x, y } = this.#positions.get(node);
+      element.style.left = `${x}px`;
+      element.style.top = `${y}px`;
+    }
     this.titles.replaceChildren(...this.#labels.map(({ text, x, y }) => {
       const title = h("div", { class: "area" }, text);
       title.style.left = `${x}px`;
@@ -762,6 +774,18 @@ class NodeEditorPanel extends HTMLElement {
     this.hint.textContent = "Keine Entität passt zu diesem Filter";
     this.#applyView();
     this.#markSelection(wires);
+  }
+
+  #placeNodes(visible, wires) {
+    if (!this.#isArranged) {
+      const { positions, labels, routes } = this.#arrange(visible, wires, this.#isFiltered ? {} : store.places);
+      this.#positions = positions;
+      this.#labels = labels;
+      this.#routes = routes;
+      this.#isArranged = true;
+    } else if ([...visible].some((node) => !this.#positions.has(node))) {
+      this.#positions = this.#arrange(visible, wires, Object.fromEntries(this.#positions)).positions;
+    }
   }
 
   #markSelection(wires) {
@@ -816,7 +840,7 @@ class NodeEditorPanel extends HTMLElement {
         onpointerdown: (event) => event.stopPropagation(),
         onclick: () => {
           if (!store.open.delete(entityId)) store.open.add(entityId);
-          if (this.#isFiltered) this.#rearrange();
+          if (this.#isFiltered) this.#isArranged = false;
           this.#renderNodes();
         },
       }, isOpen ? "Kanäle zuklappen" : "Kanäle anzeigen"));
@@ -872,16 +896,11 @@ class NodeEditorPanel extends HTMLElement {
 
   // ------------------------------------------------------------------ wires
 
-  /** Where a port is. Measured once and then moved along with its node. */
-  #portPlace({ node, side, name }) {
-    const port = this.#ports.get(`${node}|${side}|${name}`);
-    const place = this.#positions.get(node);
-    if (!port || !place) return null;
-    if (!port.offset) {
-      const center = this.#centerOf(port.element);
-      port.offset = { x: center.x - place.x, y: center.y - place.y };
-    }
-    return { x: place.x + port.offset.x, y: place.y + port.offset.y };
+  /** Where a port is, or null if it is not shown. */
+  #portPlace(port) {
+    const place = this.#positions.get(port.node);
+    if (!place || !this.#ports.has(`${port.node}|${port.side}|${port.name}`)) return null;
+    return { x: place.x + (port.side === "out" ? NODE_WIDTH : 0), y: place.y + this.#portOf(port) };
   }
 
   #centerOf(element) {
@@ -889,28 +908,38 @@ class NodeEditorPanel extends HTMLElement {
     return this.#toWorld(box.left + box.width / 2, box.top + box.height / 2);
   }
 
-  #curve(from, to) {
-    const bend = Math.max(40, Math.min(160, Math.abs(to.x - from.x) / 2));
-    return `M${from.x},${from.y} C${from.x + bend},${from.y} ${to.x - bend},${to.y} ${to.x},${to.y}`;
+  #boxes() {
+    return [...this.#heights].map(([node, height]) => ({ ...this.#positions.get(node), height }));
+  }
+
+  #pathOfWire({ id }, from, to) {
+    const route = this.#routes.get(id);
+    const isAt = (point, port) => Math.abs(point.x - port.x) < 2 && Math.abs(point.y - port.y) < 2;
+    return pathOf(route && isAt(route[0], from) && isAt(route[route.length - 1], to) ? route : simpleRoute(from, to, this.#boxes()));
   }
 
   #renderWires(wires = this.#wires()) {
+    const { node, wire: selected } = this.#selection ?? {};
     const elements = [];
+    const highlighted = [];
     for (const wire of wires) {
       const from = this.#portPlace(wire.from);
       const to = this.#portPlace(wire.to);
       if (!from || !to) continue;
-      const curve = this.#curve(from, to);
-      const group = svg("g", { class: `wire${this.#selection?.wire?.id === wire.id ? " selected" : ""}` },
-        svg("path", { class: `line${wire.shownOnly ? " shown-only" : wire.input ? "" : " direct"}`, d: curve }),
-        svg("path", { class: "hit", d: curve }));
+      const path = this.#pathOfWire(wire, from, to);
+      const isRelated = node && (wire.from.node === node || wire.to.node === node);
+      const state = selected?.id === wire.id ? " selected" : isRelated ? " related" : "";
+      const group = svg("g", { class: `wire${state}` },
+        svg("path", { class: `line${wire.shownOnly ? " shown-only" : wire.input ? "" : " direct"}`, d: path }),
+        svg("path", { class: "hit", d: path }));
       group.addEventListener("pointerdown", (event) => {
         event.stopPropagation();
         this.#select({ wire });
       });
-      elements.push(group);
+      (state ? highlighted : elements).push(group);
     }
-    this.lines.replaceChildren(...elements);
+    this.lines.classList.toggle("faded", highlighted.length > 0);
+    this.lines.replaceChildren(...elements, ...highlighted);
   }
 
   // ------------------------------------------------------------------- view
@@ -1079,7 +1108,7 @@ class NodeEditorPanel extends HTMLElement {
     this.#track(down, (move) => {
       moved ||= Math.hypot(move.clientX - down.clientX, move.clientY - down.clientY) > 4;
       const to = this.#toWorld(move.clientX, move.clientY);
-      line.setAttribute("d", port.side === "out" ? this.#curve(from, to) : this.#curve(to, from));
+      line.setAttribute("d", pathOf(port.side === "out" ? simpleRoute(from, to) : simpleRoute(to, from)));
     }, (up) => {
       line.remove();
       this.canvas.classList.remove("wiring");
@@ -1129,7 +1158,7 @@ class NodeEditorPanel extends HTMLElement {
             // An entity that belongs to another flow stays there
             const isLoose = !this.#wires().some(({ from, to }) => from.node === node || to.node === node);
             if (isLoose || !this.#positions.has(node)) {
-              this.#move(node, freePlace(this.#positions, this.#sizeOf(new Map()), node, x, point ? point.y - 23 : own.y));
+              this.#positions.set(node, freePlace(this.#positions, (other) => this.#heightOf(other), node, x, point ? point.y - 23 : own.y));
             }
             this.#keepPlace(port.node, node);
             automation.config = addEntity(input, automation.config, id);

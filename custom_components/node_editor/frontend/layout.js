@@ -1,10 +1,11 @@
 // Decides which nodes are visible and where they are if nobody moved them.
 
-export const NODE_WIDTH = 230;
+import { layoutLayers, NODE_WIDTH } from "./layers.js";
+
+export { NODE_WIDTH };
 const COLUMN = 330;
 const GAP = 16;
 const BLOCK_GAP = 70;
-const MAX_BLOCK_HEIGHT = 1500;
 
 const isEntity = (node) => node.startsWith("entity:");
 const automationNode = (uid) => `automation:${uid}`;
@@ -64,52 +65,46 @@ function placeTogether(columns, y, positions, sizeOf) {
   }
 }
 
-/** All nodes that are connected with one of these, directly or through others. */
-export function connectedNodes(nodes, wires) {
+function neighboursOf(wires) {
   const neighbours = new Map();
-  for (const { uid, from, to } of wires) {
-    for (const [a, b] of [[from.node, automationNode(uid)], [to.node, automationNode(uid)]]) {
+  for (const { from, to } of wires) {
+    for (const [a, b] of [[from.node, to.node], [to.node, from.node]]) {
       if (!neighbours.has(a)) neighbours.set(a, new Set());
-      if (!neighbours.has(b)) neighbours.set(b, new Set());
       neighbours.get(a).add(b);
-      neighbours.get(b).add(a);
     }
   }
+  return neighbours;
+}
+
+function reachable(nodes, neighbours) {
   const found = new Set(nodes);
   for (const node of found) for (const other of neighbours.get(node) ?? []) found.add(other);
   return found;
 }
 
-/** Put the entities next to their automations: what it reads left, what it controls right. */
-function blockOf(rows, sizeOf) {
-  const places = new Map();
-  let left = 0;
-  let top = 0;
-  let width = 0;
-  let height = 0;
-  for (const row of rows) {
-    const columns = [row.from, row.own, row.to].map((nodes) => nodes.filter((node) => !places.has(node)));
-    if (!columns.flat().length) continue;
-    if (top > MAX_BLOCK_HEIGHT) {
-      left = width + COLUMN - NODE_WIDTH;
-      top = 0;
-    }
-    let bottom = top;
-    columns.forEach((nodes, index) => {
-      let y = top;
-      for (const node of nodes) {
-        if (places.has(node)) continue;
-        const x = left + index * COLUMN;
-        places.set(node, { x, y });
-        width = Math.max(width, x + NODE_WIDTH);
-        y += sizeOf(node) + GAP;
-      }
-      bottom = Math.max(bottom, y);
-    });
-    top = bottom + GAP;
-    height = Math.max(height, bottom - GAP);
+/** All nodes that are connected with one of these, directly or through others. */
+export const connectedNodes = (nodes, wires) => reachable(nodes, neighboursOf(wires));
+
+/** Put nodes without a place beside the nodes they are wired to, automation by automation. */
+function placeBeside(members, wires, positions, sizeOf) {
+  const rows = new Map(members.filter((node) => !isEntity(node)).map((node) => [node.slice(11), { from: [], own: [node], to: [] }]));
+  for (const { uid, from, to } of wires) {
+    if (!rows.has(uid)) rows.set(uid, { from: [], own: [], to: [] });
+    if (isEntity(from.node)) rows.get(uid).from.push(from.node);
+    if (isEntity(to.node)) rows.get(uid).to.push(to.node);
   }
-  return { places, width, height };
+  const waiting = [...rows.values()];
+  const isPlaced = (row) => [...row.from, ...row.own, ...row.to].some((node) => positions.has(node));
+  while (waiting.length) {
+    const [row] = waiting.splice(Math.max(0, waiting.findIndex(isPlaced)), 1);
+    const columns = [row.from, row.own, row.to];
+    const anchorColumn = [1, 0, 2].find((index) => columns[index].some((node) => positions.has(node)));
+    const anchor = positions.get(columns[anchorColumn].find((node) => positions.has(node)));
+    placeTogether(columns.map((column, index) => ({
+      x: anchor.x + (index - anchorColumn) * COLUMN,
+      nodes: [...new Set(column)].filter((node) => !positions.has(node)),
+    })), anchor.y, positions, sizeOf);
+  }
 }
 
 function gridOf(nodes, sizeOf, title) {
@@ -124,98 +119,119 @@ function gridOf(nodes, sizeOf, title) {
   return { places, title, width: columns * (NODE_WIDTH + 30) - 30, height: y - GAP };
 }
 
-/** Put blocks next to each other and start a new row when it is full. */
-function pack(blocks, startY, positions, labels) {
+/** Put blocks into the free place that is highest, on an area with the shape of a screen. */
+function pack(blocks, startY, positions, labels, routes) {
   const area = blocks.reduce((sum, { width, height }) => sum + (width + BLOCK_GAP) * (height + BLOCK_GAP), 0);
-  const limit = Math.max(1500, Math.sqrt(area * 1.8));
-  let x = 0;
-  let y = startY;
-  let rowHeight = 0;
-  for (const { places, width, height, title } of blocks) {
-    if (x && x + width > limit) {
-      x = 0;
-      y += rowHeight + BLOCK_GAP;
-      rowHeight = 0;
+  const limit = Math.max(1500, Math.sqrt(area * 1.8), ...blocks.map(({ width }) => width));
+  let skyline = [{ x: 0, width: limit + BLOCK_GAP, y: startY }];
+  let bottom = startY;
+  for (const block of blocks) {
+    const width = block.width + BLOCK_GAP;
+    let best = null;
+    for (const { x } of skyline) {
+      if (x + block.width > limit) continue;
+      const y = Math.max(...skyline.filter((part) => part.x < x + width && x < part.x + part.width).map((part) => part.y));
+      if (!best || y < best.y) best = { x, y };
     }
-    for (const [node, place] of places) positions.set(node, { x: x + place.x, y: y + place.y });
-    if (title) labels.push({ text: title, x, y });
-    x += width + BLOCK_GAP;
-    rowHeight = Math.max(rowHeight, height);
+    const { x, y } = best;
+    for (const [node, place] of block.places) positions.set(node, { x: x + place.x, y: y + place.y });
+    for (const [id, points] of block.routes ?? []) routes.set(id, moved(points, x, y));
+    if (block.title) labels.push({ text: block.title, x, y });
+    const end = y + block.height + BLOCK_GAP;
+    bottom = Math.max(bottom, end);
+    skyline = [
+      ...skyline.flatMap((part) => {
+        const right = part.x + part.width;
+        const rest = [];
+        if (part.x < x) rest.push({ ...part, width: Math.min(right, x) - part.x });
+        if (right > x + width) rest.push({ ...part, x: Math.max(part.x, x + width), width: right - Math.max(part.x, x + width) });
+        return rest;
+      }),
+      { x, width, y: end },
+    ].sort((a, b) => a.x - b.x);
   }
-  return y + rowHeight + BLOCK_GAP;
+  return bottom;
+}
+
+const moved = (points, dx, dy) => points.map(({ x, y }) => ({ x: x + dx, y: y + dy }));
+
+/**
+ * How far a group stands from its automatic arrangement. Wires between nodes
+ * that nobody moved can then keep their way.
+ */
+function shiftOf(places, positions) {
+  const counts = new Map();
+  for (const [node, place] of places) {
+    const own = positions.get(node);
+    if (!own) continue;
+    const key = `${own.x - place.x},${own.y - place.y}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return [...counts].sort((a, b) => b[1] - a[1])[0][0].split(",").map(Number);
 }
 
 /**
- * Arrange nodes. Those with a place stay there, the others are put near the
- * automation they belong to, or with it into a free area. Entities without a
- * wire are grouped, for example by area.
+ * Arrange nodes. Those with a place stay there, nodes that are connected with
+ * them are put beside them. All other groups of connected nodes are arranged
+ * in layers. Entities without a wire are grouped, for example by area.
+ * `routes` has the points of the wires.
  */
-export function arrange(nodes, wires, { sizeOf, groupOf, places = {} }) {
-  const positions = new Map();
-  const labels = [];
-  for (const node of nodes) if (places[node]) positions.set(node, { x: places[node].x, y: places[node].y });
-
-  const rows = new Map();
-  for (const node of nodes) {
-    if (!isEntity(node)) rows.set(node.slice(11), { from: [], own: [node], to: [] });
-  }
+export function arrange(nodes, wires, { sizeOf, portOf, groupOf, places = {} }) {
   const shown = new Set(nodes);
-  for (const { uid, from, to } of wires) {
-    if (!shown.has(from.node) && !shown.has(to.node)) continue;
-    if (!rows.has(uid)) rows.set(uid, { from: [], own: [], to: [] });
-    const row = rows.get(uid);
-    if (isEntity(from.node) && shown.has(from.node)) row.from.push(from.node);
-    if (isEntity(to.node) && shown.has(to.node)) row.to.push(to.node);
-  }
-
-  // Automations that share an entity belong together
-  const groups = new Map();
-  const groupByNode = new Map();
-  for (const [uid, row] of rows) {
-    const members = [...row.from, ...row.own, ...row.to];
-    const joined = new Set(members.map((node) => groupByNode.get(node)).filter(Boolean));
-    const group = [...joined][0] ?? { rows: [] };
-    for (const other of joined) {
-      if (other === group) continue;
-      group.rows.push(...other.rows);
-      groups.delete(other);
-      for (const [node, owner] of groupByNode) if (owner === other) groupByNode.set(node, group);
-    }
-    group.rows.push(row);
-    groups.set(group, uid);
-    for (const node of members) groupByNode.set(node, group);
-  }
-
+  const shownWires = wires.filter(({ from, to }) => shown.has(from.node) && shown.has(to.node));
+  const neighbours = neighboursOf(shownWires);
+  const done = new Set();
   const blocks = [];
-  for (const group of groups.keys()) {
-    const isPlaced = (row) => [...row.from, ...row.own, ...row.to].some((node) => positions.has(node));
-    const waiting = [...group.rows];
-    if (!waiting.some(isPlaced)) {
-      blocks.push(blockOf(waiting, sizeOf));
-      continue;
-    }
-    while (waiting.length) {
-      const [row] = waiting.splice(Math.max(0, waiting.findIndex(isPlaced)), 1);
-      const columns = [row.from, row.own, row.to];
-      const anchorColumn = [1, 0, 2].find((index) => columns[index].some((node) => positions.has(node)));
-      const anchor = positions.get(columns[anchorColumn].find((node) => positions.has(node)));
-      placeTogether(columns.map((column, index) => ({
-        x: anchor.x + (index - anchorColumn) * COLUMN,
-        nodes: [...new Set(column)].filter((node) => !positions.has(node)),
-      })), anchor.y, positions, sizeOf);
-    }
-  }
-
   const loose = new Map();
   for (const node of nodes) {
-    if (positions.has(node) || groupByNode.has(node)) continue;
-    const title = groupOf(node);
-    if (!loose.has(title)) loose.set(title, []);
-    loose.get(title).push(node);
+    if (done.has(node)) continue;
+    const group = reachable([node], neighbours);
+    for (const member of group) done.add(member);
+    if (group.size === 1 && !neighbours.has(node) && isEntity(node)) {
+      if (loose.has(groupOf(node))) loose.get(groupOf(node)).push(node);
+      else loose.set(groupOf(node), [node]);
+      continue;
+    }
+    const members = nodes.filter((other) => group.has(other));
+    const own = shownWires.filter(({ from }) => group.has(from.node));
+    blocks.push({ ...layoutLayers(members, own, { sizeOf, portOf }), members, wires: own });
   }
-  let y = 0;
-  for (const [node, place] of positions) y = Math.max(y, place.y + sizeOf(node) + BLOCK_GAP);
-  y = pack(blocks, y, positions, labels);
-  pack([...loose].map(([title, members]) => gridOf(members, sizeOf, title)), y, positions, labels);
-  return { positions, labels };
+  // Large groups first, small ones fill the space beside them
+  const isLarge = ({ members }) => members.length > 12;
+  blocks.sort((a, b) => isLarge(b) - isLarge(a) || (isLarge(a) && isLarge(b) ? b.height - a.height : 0));
+
+  // First as if nobody had moved anything, so that moving one node does not change the rest
+  const positions = new Map();
+  const labels = [];
+  const routes = new Map();
+  const bottom = pack(blocks, 0, positions, labels, routes);
+  pack([...loose].map(([title, members]) => gridOf(members, sizeOf, title)), bottom, positions, labels, routes);
+
+  const placed = nodes.filter((node) => places[node]);
+  if (!placed.length) return { positions, labels, routes };
+
+  const fixed = new Map(placed.map((node) => [node, { x: places[node].x, y: places[node].y }]));
+  const free = [];
+  for (const block of blocks) {
+    if (!block.members.some((member) => fixed.has(member))) {
+      free.push(block);
+      continue;
+    }
+    const [dx, dy] = shiftOf(block.places, fixed);
+    for (const [id, points] of block.routes) routes.set(id, moved(points, dx, dy));
+    placeBeside(block.members, block.wires, fixed, sizeOf);
+  }
+  // Only what is in the way of a moved node has to go somewhere else
+  const isFree = (node, { x, y }) => ![...fixed].some(([other, place]) => Math.abs(place.x - x) < NODE_WIDTH + GAP &&
+    y < place.y + sizeOf(other) + GAP && place.y < y + sizeOf(node) + GAP);
+  const homeless = free.filter(({ members }) => !members.every((node) => isFree(node, positions.get(node))));
+  const looseNodes = [...loose.values()].flat().filter((node) => !fixed.has(node));
+  const crowded = looseNodes.filter((node) => !isFree(node, positions.get(node)));
+  for (const [node, place] of fixed) positions.set(node, place);
+  for (const { members } of homeless) for (const node of members) positions.delete(node);
+  for (const node of crowded) positions.delete(node);
+  const below = Math.max(0, ...[...positions].map(([node, { y }]) => y + sizeOf(node) + BLOCK_GAP));
+  const end = pack(homeless, below, positions, labels, routes);
+  if (crowded.length) pack([gridOf(crowded, sizeOf, "")], end, positions, labels, routes);
+  return { positions, labels, routes };
 }

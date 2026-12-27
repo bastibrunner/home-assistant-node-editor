@@ -48,6 +48,8 @@ path.line.shown-only { stroke-dasharray: 5 5; stroke-width: 1.5; opacity: .8; }
 path.line.direct { stroke: var(--accent-color, #ff9800); }
 path.hit { stroke: transparent; stroke-width: 16; pointer-events: stroke; cursor: pointer; }
 g.wire:hover path.line { stroke-width: 3.5; }
+g.wire.related path.line { stroke: var(--primary-color); stroke-width: 2.5; }
+.faded g.wire:not(.related, .selected, :hover) { opacity: .4; }
 g.wire.selected path.line { stroke: var(--primary-color); stroke-width: 3.5; }
 path.draft { stroke: var(--primary-color); stroke-width: 2.5; stroke-dasharray: 6 5; }
 .empty { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; padding: 24px; color: var(--secondary-text-color); pointer-events: none; line-height: 1.5; }

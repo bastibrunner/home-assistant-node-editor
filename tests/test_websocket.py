@@ -150,6 +150,7 @@ async def test_used_entities(
         "actions": [
             {"delay": 1},
             {"action": "light.turn_on", "target": {"entity_id": ["light.a"]}},
+            {"action": "light.turn_off", "target": {"entity_id": "all"}},
         ],
     }
     http = await hass_client()

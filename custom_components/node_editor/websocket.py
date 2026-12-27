@@ -55,7 +55,12 @@ def _blueprint_inputs(entity: Any) -> dict[str, Any] | None:
 
 def _used_entities(entity: Any, config: dict[str, Any]) -> dict[str, list[str]]:
     """Return the entities of an automation, for those that are not from a blueprint."""
-    used = entity.referenced_entities if entity else set()
+    # "all" is not an entity
+    used = (
+        {name for name in entity.referenced_entities if "." in name}
+        if entity
+        else set()
+    )
     controls = controlled_entities(config) & used
     return {"reads": sorted(used - controls), "controls": sorted(controls)}
 
