@@ -1,0 +1,10 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Node-Editor",
+        "description": "Fügt der Seitenleiste einen Editor hinzu, in dem Entitäten und Blueprints miteinander verbunden werden. Vorhandene Automatisierungen ändern sich dadurch nicht."
+      }
+    }
+  }
+}

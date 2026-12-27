@@ -1,0 +1,10 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Node editor",
+        "description": "Adds an editor to the sidebar in which entities and blueprints are wired together. Existing automations are not changed."
+      }
+    }
+  }
+}

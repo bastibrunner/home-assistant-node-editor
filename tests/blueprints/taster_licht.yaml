@@ -1,0 +1,202 @@
+blueprint:
+  name: "WAGO 750: Taster schaltet und dimmt Licht"
+  description: >-
+    Kurz drücken schaltet das Licht an oder aus, doppelt drücken gibt volle Helligkeit. Halten
+    dimmt, bis der Taster losgelassen wird: über 75 % wird es zuerst dunkler, sonst heller. An
+    den Enden kehrt die Richtung um.
+  domain: automation
+  homeassistant:
+    min_version: 2026.10.0
+  input:
+    buttons:
+      name: Taster
+      description: Einer oder mehrere. Sie müssen in den Optionen der Integration als Taster ausgewählt sein.
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - integration: wago750
+              domain: event
+    light:
+      name: Licht
+      description: Ein Dimmer, eine DALI-Lampe oder eine Gruppe.
+      selector:
+        entity:
+          filter:
+            - domain: light
+    memory:
+      name: Merker für die Dimmrichtung
+      description: >-
+        Ein Schalter-Helfer, für jedes Licht ein eigener. Damit wechselt die Richtung bei jedem
+        Halten, bis das Licht aus war. Ohne ihn zählt immer nur die Helligkeit.
+      default: []
+      selector:
+        entity:
+          filter:
+            - domain: input_boolean
+    motion_timer:
+      name: Timer des Bewegungsmelders
+      description: >-
+        Der Timer-Helfer aus der Vorlage für Bewegungsmelder. Hat die Bewegung das Licht
+        eingeschaltet, lässt ein kurzer Druck es dauerhaft an.
+      default: []
+      selector:
+        entity:
+          filter:
+            - domain: timer
+    on_brightness:
+      name: Helligkeit beim Einschalten
+      description: 0 nimmt die letzte Helligkeit.
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 100
+          unit_of_measurement: "%"
+    night:
+      name: Nachtmodus
+      description: Ein Schalter-Helfer. Ist er an, geht das Licht mit der Helligkeit für die Nacht an.
+      default: []
+      selector:
+        entity:
+          filter:
+            - domain: input_boolean
+    night_brightness:
+      name: Helligkeit im Nachtmodus
+      default: 20
+      selector:
+        number:
+          min: 1
+          max: 100
+          unit_of_measurement: "%"
+    threshold:
+      name: Zuerst dunkler ab
+      default: 75
+      selector:
+        number:
+          min: 1
+          max: 99
+          unit_of_measurement: "%"
+    step:
+      name: Schrittweite
+      default: 5
+      selector:
+        number:
+          min: 1
+          max: 25
+          unit_of_measurement: "%"
+    interval:
+      name: Zeit zwischen zwei Schritten
+      default: 280
+      selector:
+        number:
+          min: 100
+          max: 1000
+          step: 10
+          unit_of_measurement: ms
+
+# The end of holding restarts the automation and so ends the dimming
+mode: restart
+max_exceeded: silent
+
+triggers:
+  - trigger: state
+    entity_id: !input buttons
+    not_to:
+      - unavailable
+      - unknown
+
+variables:
+  light: !input light
+  step: !input step
+  threshold: !input threshold
+  memory: !input memory
+  motion_timer: !input motion_timer
+  night: !input night
+  night_brightness: !input night_brightness
+  on_brightness: !input on_brightness
+  # Whether the light is only on because of a motion
+  by_motion: "{{ motion_timer | length > 0 and is_state(motion_timer, 'active') and is_state(light, 'on') }}"
+
+conditions:
+  # After a reconnection the last gesture appears again, but it is an old one
+  - condition: template
+    value_template: >-
+      {{ trigger.from_state is not none
+         and trigger.from_state.state != trigger.to_state.state
+         and (now() - as_datetime(trigger.to_state.state)).total_seconds() < 5 }}
+
+actions:
+  # Whoever uses the button wants the light to stay as it is then
+  - if: "{{ by_motion }}"
+    then:
+      - action: timer.cancel
+        target:
+          entity_id: "{{ motion_timer }}"
+  - choose:
+      # A press of medium length counts as short; after dimming the same event has no meaning
+      - conditions: >-
+          {{ trigger.to_state.attributes.event_type == 'pressed'
+             or (trigger.to_state.attributes.event_type == 'long_press'
+                 and trigger.from_state.attributes.get('event_type') != 'hold_end') }}
+        sequence:
+          - choose:
+              - conditions: "{{ by_motion }}"
+                sequence: []
+              - conditions: "{{ is_state(light, 'on') }}"
+                sequence:
+                  - action: light.turn_off
+                    target:
+                      entity_id: !input light
+            default:
+              - variables:
+                  brightness: >-
+                    {{ night_brightness if night | length > 0 and is_state(night, 'on')
+                       else on_brightness }}
+              - action: light.turn_on
+                target:
+                  entity_id: !input light
+                data: "{{ {'brightness_pct': brightness} if brightness > 0 else {} }}"
+
+      - conditions: "{{ trigger.to_state.attributes.event_type == 'double_tap' }}"
+        sequence:
+          - action: light.turn_on
+            target:
+              entity_id: !input light
+            data:
+              brightness_pct: 100
+
+      - conditions: "{{ trigger.to_state.attributes.event_type == 'hold_start' }}"
+        sequence:
+          - variables:
+              start: "{{ (state_attr(light, 'brightness') or 0) / 255 * 100 }}"
+              # The memory only counts if the light was not off since then
+              remembered: >-
+                {{ memory | length > 0 and is_state(light, 'on') and states[memory] is not none
+                   and states[memory].last_reported > states[light].last_changed }}
+              direction: >-
+                {{ (-1 if is_state(memory, 'on') else 1) if remembered
+                   else (-1 if start > threshold else 1) }}
+          - repeat:
+              # The number of steps is limited in case the release gets lost
+              while: >-
+                {{ is_state_attr(trigger.entity_id, 'event_type', 'hold_start')
+                   and repeat.index <= 200 }}
+              sequence:
+                - action: light.turn_on
+                  target:
+                    entity_id: !input light
+                  data:
+                    # Goes back and forth between 1 and 100 %
+                    brightness_pct: >-
+                      {% set way = (start - 1 + direction * step * repeat.index) % 198 %}
+                      {{ (1 + (way if way <= 99 else 198 - way)) | round | int }}
+                - delay:
+                    milliseconds: !input interval
+                - if: "{{ memory | length > 0 }}"
+                  then:
+                    - action: >-
+                        {% set way = (start - 1 + direction * step * repeat.index) % 198 %}
+                        input_boolean.turn_{{ 'on' if (way <= 99) == (direction > 0) else 'off' }}
+                      target:
+                        entity_id: "{{ memory }}"

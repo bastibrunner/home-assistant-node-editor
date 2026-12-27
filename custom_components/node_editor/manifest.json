@@ -1,0 +1,14 @@
+{
+  "domain": "node_editor",
+  "name": "Node-Editor",
+  "codeowners": ["@bastibrunner"],
+  "config_flow": true,
+  "dependencies": ["automation", "blueprint", "config", "frontend", "http", "panel_custom", "websocket_api"],
+  "documentation": "https://github.com/bastibrunner/home-assistant-node-editor",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/bastibrunner/home-assistant-node-editor/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.1.0"
+}
